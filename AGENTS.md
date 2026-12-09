@@ -67,5 +67,6 @@ ctest --preset debug-tsan --output-on-failure
 | 核心模块一致性/崩溃安全/并发体检 | `audit` | `.agent/skills/audit/SKILL.md` |
 | 单测/模拟失败、Sanitizer 报错排错 | `bug` | `.agent/skills/bug/SKILL.md` |
 | 提交前代码质量与架构边界评审 | `review` | `.agent/skills/review/SKILL.md` |
+| 补充 C/C++ 接口契约与关键流程注释 | `comment` | `.agent/skills/comment/SKILL.md` |
 | 完成功能单元或人工拍板后整理 Commit/PR | `pr` | `.agent/skills/pr/SKILL.md` |
 | P6 基准压测、`perf/strace` 剖析与优化对照 | `bench` | `.agent/skills/bench/SKILL.md` |
