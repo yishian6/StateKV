@@ -1,0 +1,70 @@
+syntax = "proto3";
+
+package statekv.proto;
+
+enum KvOperation {
+  KV_OP_UNSPECIFIED = 0;
+  KV_OP_GET = 1;
+  KV_OP_PUT = 2;
+  KV_OP_DELETE = 3;
+  KV_OP_CAS = 4;
+}
+
+// 业务结果与传输状态共用响应枚举，快照只保存已执行请求的业务结果。
+enum KvStatus {
+  KV_STATUS_UNSPECIFIED = 0;
+  KV_STATUS_OK = 1;
+  KV_STATUS_NOT_FOUND = 2;
+  KV_STATUS_CONFLICT = 3;
+  KV_STATUS_NOT_LEADER = 4;
+  KV_STATUS_TIMEOUT = 5;
+  KV_STATUS_BUSY = 6;
+  KV_STATUS_INVALID_REQUEST = 7;
+  KV_STATUS_UNAVAILABLE = 8;
+  KV_STATUS_STALE_REQUEST = 9;  // 序号比该客户端最新已执行的请求更旧。
+  KV_STATUS_CAPACITY_EXCEEDED = 10;
+}
+
+message KvRequest {
+  bytes client_id = 1;
+  uint64 request_id = 2;  // 每个 client_id 从 1 起连续编号，重试沿用原序号。
+  KvOperation op = 3;
+  bytes key = 4;
+  bytes value = 5;
+  uint64 expected_revision = 6;  // CAS 中 0 表示仅当键不存在时写入。
+  uint64 ttl_ms = 7;  // 相对时长，单位毫秒。P0 只接受 0。
+}
+
+message KvResponse {
+  KvStatus status = 1;
+  bytes value = 2;
+  // GET 返回读取的版本，成功写入或删除返回应用索引，CAS 冲突返回当前版本。
+  uint64 revision = 3;
+  uint32 leader_hint = 4;
+  string message = 5;
+}
+
+message KvSnapshotData {
+  uint32 format_version = 1;
+  uint64 last_applied = 2;
+
+  message Entry {
+    bytes key = 1;
+    bytes value = 2;
+    uint64 revision = 3;
+  }
+
+  // 持久化原请求参数和响应，以便换主或恢复后继续识别重试。
+  message ClientRecord {
+    KvRequest request = 1;
+    KvResponse result = 2;
+  }
+
+  repeated Entry entries = 3;
+  repeated ClientRecord clients = 4;
+}
+
+message KvSnapshot {
+  bytes payload = 1;
+  fixed32 checksum = 2;  // 对 payload 原始字节计算的 CRC32。
+}

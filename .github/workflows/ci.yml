@@ -18,12 +18,16 @@ jobs:
         preset: [debug-asan, debug-tsan]
     steps:
       - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libgtest-dev libprotobuf-dev protobuf-compiler libspdlog-dev
       - name: Verify local documents are excluded
         run: test -z "$(git ls-files -- docs/ doc/)"
       - run: cmake --preset ${{ matrix.preset }}
       - run: cmake --build --preset ${{ matrix.preset }} --parallel
       - name: Run CTest
-        run: ctest --preset ${{ matrix.preset }} --output-on-failure
+        run: ctest --preset ${{ matrix.preset }} --output-on-failure --no-tests=error
 
   release:
     if: github.ref_type == 'tag'
@@ -33,9 +37,13 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libgtest-dev libprotobuf-dev protobuf-compiler libspdlog-dev
       - run: cmake --preset release
       - run: cmake --build --preset release --parallel
-      - run: ctest --preset release --output-on-failure
+      - run: ctest --preset release --output-on-failure --no-tests=error
       - name: Publish verified source archive
         env:
           GH_TOKEN: ${{ github.token }}
