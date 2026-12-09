@@ -40,6 +40,7 @@ StateKV 是面向 Linux / C++17 的固定三节点内存型强一致 KV 服务�
 - 错误处理：所有 `write`/`fsync`/`rename`/Storage/Codec 返回值必须显式检查，不得静默忽略。
 - 协议规范：Proto 枚举 `0` 值一律定义为 `*_UNSPECIFIED`；严格区分连接级 `rpc_id` 与业务去重 `client_id/request_id`。
 - **提交节制**：严禁每次零散小改就自动 `git commit`；仅在完成可独立验收的功能单元，或由人明确指示时，才按 `pr` skill 发起提交并先经人确认。
+- **提交语言**：保留 `feat(raft)` 等类型与范围前缀，标题说明和正文使用中文。
 
 ## 4. 必须通过的构建与验证命令
 
