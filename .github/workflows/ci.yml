@@ -1,0 +1,45 @@
+name: CI and release
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [debug-asan, debug-tsan]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify local documents are excluded
+        run: test -z "$(git ls-files -- docs/ doc/)"
+      - run: cmake --preset ${{ matrix.preset }}
+      - run: cmake --build --preset ${{ matrix.preset }} --parallel
+      - name: Run CTest
+        run: ctest --preset ${{ matrix.preset }} --output-on-failure
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake --preset release
+      - run: cmake --build --preset release --parallel
+      - run: ctest --preset release --output-on-failure
+      - name: Publish verified source archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive="statekv-${GITHUB_SHA}.tar.gz"
+          git archive --format=tar.gz --prefix=statekv/ --output="$archive" HEAD
+          gh release create "$GITHUB_REF_NAME" "$archive" --verify-tag --generate-notes
