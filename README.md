@@ -5,9 +5,10 @@ StateKV 是一个面向 Linux 的 C++17 分布式键值存储项目，目标是�
 ## 当前进度
 
 - **P0 已完成**。内存 KV 状态机支持 Get、Put、Delete、CAS 和 Noop。写入使用全局日志索引作为 revision，客户端重试按请求 ID 去重。快照保存应用索引、键值和去重结果，恢复时校验 CRC32。
-- **P1 已完成日志基础**。RaftLog 支持逻辑索引查询、限量切片、冲突后缀替换、压缩和恢复，并保护已提交前缀。Storage 和 Transport 的接口已经定义。确定性集群模拟、选举、复制和提交仍在开发路线中。
+- **P1 已完成**。`RaftLog` 负责快照偏移后的逻辑索引、限量切片、冲突后缀替换与压缩；`RaftCore` 完成随机化选举、心跳、投票与任期持久化、`AppendEntries` 冲突回退、仅当前任期日志多数派提交、新 Leader Noop、有序 apply，以及阈值快照与分块 `InstallSnapshot`。
+- **确定性模拟已建立**。`tests/simulation` 用可推进时钟、固定种子网络（延迟/丢包/重复/乱序/分区）和内存 Storage 驱动三节点，覆盖 R01–R10、快照追赶与 100 个固定种子混沌测试；全程检查“同任期至多一主、已提交日志不被覆写、同索引应用内容一致”。
 
-当前可以构建静态库并运行单元测试。三节点服务进程和 CLI 会随网络集成阶段交付。
+当前产物是静态库与测试，不包含真实磁盘和网络进程；`FakeStorage` 不是崩溃安全实现，相关结论仅限确定性模拟。三节点 WAL、Server/CLI 分别由 P2、P3 交付。
 
 ## 构建与测试
 
@@ -34,6 +35,7 @@ ctest --preset debug-asan --output-on-failure --no-tests=error
 | [include/statekv/raft/](include/statekv/raft/) 与 [src/raft/](src/raft/) | Raft 日志与存储、传输接口 |
 | [proto/](proto/) | KV 请求与响应、Raft 消息及快照编码 |
 | [tests/unit/](tests/unit/) | 公共组件、协议、KV 与 RaftLog 单元测试 |
+| [tests/simulation/](tests/simulation/) | Fake 三件套、SimCluster 不变量检查、R01–R10 与混沌测试 |
 
 ## 持续集成与发布
 

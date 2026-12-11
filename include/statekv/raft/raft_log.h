@@ -49,6 +49,12 @@ public:
     StatusOr<std::vector<proto::LogEntry>> slice(Index from, std::size_t maxBytes) const;
 
     /**
+     * @brief 读取单条日志，用于按提交边界有序 apply。
+     * @return 已压缩或越过末尾时返回 NotFound，其余情况返回条目副本。
+     */
+    StatusOr<proto::LogEntry> entryAt(Index index) const;
+
+    /**
      * @brief 从 first 起替换未提交后缀。first 是末尾下一位置时表示追加。
      * @param first 首个受影响的索引，必须在已提交边界之后。
      * @param suffix 新后缀，索引必须紧接保留前缀。空后缀表示只截断。
