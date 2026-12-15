@@ -30,6 +30,15 @@ struct SnapshotMeta {
     Term lastIncludedTerm = 0;  ///< 边界日志的任期，用来判断本地日志后缀能否保留。
 };
 
+constexpr bool operator==(const SnapshotMeta& left, const SnapshotMeta& right) {
+    return left.lastIncludedIndex == right.lastIncludedIndex &&
+           left.lastIncludedTerm == right.lastIncludedTerm;
+}
+
+constexpr bool operator!=(const SnapshotMeta& left, const SnapshotMeta& right) {
+    return !(left == right);
+}
+
 /// 需要持久化的选举状态，任期和投票共同约束重启后的投票行为。
 struct HardState {
     Term currentTerm = 0;

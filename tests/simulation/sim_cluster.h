@@ -24,8 +24,9 @@ namespace sim {
 
 /**
  * @brief 由单一事件循环驱动的固定成员集群。
- * @details 每个节点拥有独立的 FakeStorage 与 KVStateMachine；消息只经 FakeTransport
- * 传递。所有随机性来自 Options::seed，因此相同种子必然复现同一执行序列。
+ * @details 每个节点默认拥有独立 FakeStorage 与 KVStateMachine，也可通过
+ * Options::storageFactory 注入真实 Storage；消息只经 FakeTransport 传递。
+ * 所有随机性来自 Options::seed，因此相同种子必然复现同一执行序列。
  */
 class SimCluster {
 public:
@@ -38,6 +39,8 @@ public:
         std::chrono::milliseconds electionMax{300};
         /// 大于 0 时每个节点在应用该数量日志后生成快照。
         std::size_t snapshotThreshold = 0;
+        /// 为空时使用 FakeStorage；测试可注入真实 WalStorage。
+        std::function<std::unique_ptr<Storage>(NodeId)> storageFactory;
         FakeTransport::Settings network;
     };
 
@@ -55,7 +58,14 @@ public:
         for (const NodeId id : ids) {
             Node node;
             node.id = id;
-            node.storage = std::make_unique<FakeStorage>();
+            if (options_.storageFactory) {
+                node.storage = options_.storageFactory(id);
+                if (!node.storage) {
+                    throw std::runtime_error("storage factory returned null");
+                }
+            } else {
+                node.storage = std::make_unique<FakeStorage>();
+            }
             node.stateMachine = std::make_unique<KVStateMachine>();
             nodes_.emplace(id, std::move(node));
         }
@@ -173,6 +183,9 @@ public:
             return;
         }
         found->second.core.reset();
+        if (options_.storageFactory) {
+            found->second.storage.reset();
+        }
         found->second.stateMachine = std::make_unique<KVStateMachine>();
         found->second.alive = false;
         found->second.lastCommit = 0;
@@ -185,6 +198,12 @@ public:
         }
         found->second.stateMachine = std::make_unique<KVStateMachine>();
         found->second.lastCommit = 0;
+        if (options_.storageFactory) {
+            found->second.storage = options_.storageFactory(node);
+            if (!found->second.storage) {
+                throw std::runtime_error("failed to reopen storage on restart");
+            }
+        }
         found->second.alive = true;
         createCore(node);
     }
@@ -192,8 +211,16 @@ public:
     // 观察接口。
     RaftCore& core(NodeId node) { return *nodes_.at(node).core; }
     const RaftCore& core(NodeId node) const { return *nodes_.at(node).core; }
-    FakeStorage& storage(NodeId node) { return *nodes_.at(node).storage; }
-    const FakeStorage& storage(NodeId node) const { return *nodes_.at(node).storage; }
+    Storage& storage(NodeId node) { return *nodes_.at(node).storage; }
+    const Storage& storage(NodeId node) const { return *nodes_.at(node).storage; }
+    /// @brief 仅在默认 FakeStorage 集群中可用；真实存储请用 storage()。
+    FakeStorage& fakeStorage(NodeId node) {
+        auto* fake = dynamic_cast<FakeStorage*>(nodes_.at(node).storage.get());
+        if (fake == nullptr) {
+            throw std::logic_error("cluster is not backed by FakeStorage");
+        }
+        return *fake;
+    }
     KVStateMachine& stateMachine(NodeId node) { return *nodes_.at(node).stateMachine; }
     FakeClock& clock() { return clock_; }
     FakeTransport& network() { return net_; }
@@ -221,7 +248,7 @@ public:
 private:
     struct Node {
         NodeId id = 0;
-        std::unique_ptr<FakeStorage> storage;
+        std::unique_ptr<Storage> storage;
         std::unique_ptr<KVStateMachine> stateMachine;
         std::unique_ptr<RaftCore> core;
         bool alive = true;

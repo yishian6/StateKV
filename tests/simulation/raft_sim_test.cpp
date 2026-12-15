@@ -474,6 +474,34 @@ proto::KvRequest putRequest(const std::string& key, const std::string& value) {
 
 }  // namespace
 
+TEST(RaftSim, SlowNetworkCommitsDuringBurstAndInstallsSnapshot) {
+    sim::SimCluster::Options options;
+    options.heartbeat = 30ms;
+    options.electionMin = 300ms;
+    options.electionMax = 600ms;
+    options.network.minLatency = options.network.maxLatency = 40ms;
+    options.snapshotThreshold = 5;
+    sim::SimCluster cluster(options);
+    ASSERT_TRUE(cluster.runUntil([&] { return cluster.leader() != 0; }, 5000ms));
+    const NodeId leader = cluster.leader();
+    const NodeId lagging = leader == 1 ? 2 : 1;
+    cluster.crash(lagging);
+    Index last = 0;
+    for (int i = 0; i < 40; ++i) {
+        auto result = cluster.propose(leader, putRequest(std::to_string(i), std::string(1024, 'x')));
+        ASSERT_EQ(result.status(), Status::Ok);
+        last = result.value();
+        cluster.step();
+    }
+    ASSERT_GT(cluster.core(leader).commitIndex(), 1U) << cluster.failure();
+    ASSERT_TRUE(cluster.runUntil([&] { return cluster.core(leader).commitIndex() >= last; }, 2s));
+    ASSERT_GT(cluster.core(leader).log().snapshotMeta().lastIncludedIndex, 0U);
+    cluster.restart(lagging);
+    ASSERT_TRUE(cluster.runUntil([&] { return cluster.core(lagging).lastApplied() >= last; }, 5s))
+        << cluster.failure();
+    EXPECT_TRUE(cluster.ok()) << cluster.failure();
+}
+
 TEST(RaftSim, R07IsolatedLeaderCannotCommitAndMajorityElectsNewLeader) {
     sim::SimCluster::Options options;
     options.seed = 7;
@@ -627,7 +655,7 @@ TEST(RaftSim, SnapshotInstallAndRestartRecoverStateMachine) {
     ASSERT_TRUE(cluster.ok()) << cluster.failure();
     EXPECT_GT(cluster.core(follower).log().snapshotMeta().lastIncludedIndex, 0U);
     // 快照大于单个分块（16 KiB），确认分块传输而非偶然一包传完。
-    EXPECT_GT(cluster.storage(follower).snapshot().data.size(), 16U * 1024U);
+    EXPECT_GT(cluster.fakeStorage(follower).snapshot().data.size(), 16U * 1024U);
     EXPECT_EQ(cluster.stateMachine(follower).lastApplied(),
               cluster.core(follower).lastApplied());
 
@@ -639,7 +667,7 @@ TEST(RaftSim, SnapshotInstallAndRestartRecoverStateMachine) {
     EXPECT_EQ(cluster.core(follower).lastApplied(), installed);
     EXPECT_EQ(cluster.stateMachine(follower).lastApplied(), installed);
     EXPECT_EQ(cluster.core(follower).currentTerm(),
-              cluster.storage(follower).hardState().currentTerm);
+              cluster.fakeStorage(follower).hardState().currentTerm);
     cluster.runFor(500ms);
     ASSERT_TRUE(cluster.ok()) << cluster.failure();
     EXPECT_GE(cluster.core(follower).lastApplied(), appliedBefore);
@@ -704,7 +732,7 @@ TEST(RaftSim, InstalledSnapshotRestoresDeduplicationTable) {
         << cluster.failure();
     ASSERT_TRUE(cluster.ok()) << cluster.failure();
 
-    const Snapshot& installed = cluster.storage(follower).snapshot();
+    const Snapshot& installed = cluster.fakeStorage(follower).snapshot();
     ASSERT_GT(installed.meta.lastIncludedIndex, firstIndex);
     KVStateMachine restored;
     ASSERT_EQ(restored.restoreSnapshot(installed.data), Status::Ok);

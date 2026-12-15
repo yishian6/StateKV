@@ -488,16 +488,23 @@ void RaftCore::handleAppendEntriesResponse(const proto::Envelope& envelope,
     if (progress.inflightRpc == 0 || envelope.rpc_id() != progress.inflightRpc) {
         return;
     }
+    if (response.success() && response.match_index() > progress.sentThrough) {
+        return;
+    }
     progress.inflightRpc = 0;
 
     if (response.success()) {
-        Index match = std::min(response.match_index(), log_.lastIndex());
+        const Index match = response.match_index();
         if (match > progress.matchIndex) {
             progress.matchIndex = match;
             progress.nextIndex = nextIndexAfter(match);
         }
         progress.nextIndex = std::min(nextIndexAfter(log_.lastIndex()), progress.nextIndex);
         advanceCommitIndex();
+        // 等待响应期间新增的日志立即合并发送，不必再等一个心跳。
+        if (!failed_ && progress.nextIndex <= log_.lastIndex()) {
+            sendAppendEntries(envelope.from());
+        }
         return;
     }
 
@@ -544,6 +551,11 @@ void RaftCore::sendAppendEntries(NodeId peer) {
         return;
     }
     Progress& progress = *found;
+    // 心跳和提案共用每个 Peer 的在途槽。超时才替换 RPC，给丢包重试留出选举余量。
+    const auto current = now();
+    if ((progress.inflightRpc != 0 || progress.snapshotRpc != 0) && current < progress.retryAt) {
+        return;
+    }
     const Index base = log_.snapshotMeta().lastIncludedIndex;
     if (progress.nextIndex <= base) {
         sendSnapshot(peer);
@@ -583,6 +595,8 @@ void RaftCore::sendAppendEntries(NodeId peer) {
 
     const std::uint64_t rpcId = nextRpcId();
     progress.inflightRpc = rpcId;
+    progress.sentThrough = prev + entries.size();
+    progress.retryAt = current + replicationTimeout();
 
     proto::Envelope envelope;
     envelope.set_protocol_version(kRaftProtocolVersion);
@@ -741,6 +755,7 @@ void RaftCore::sendSnapshot(NodeId peer) {
     envelope.set_method(proto::RPC_METHOD_INSTALL_SNAPSHOT);
     envelope.set_response(false);
     progress.snapshotRpc = envelope.rpc_id();
+    progress.retryAt = now() + replicationTimeout();
     if (!request.SerializeToString(envelope.mutable_body())) {
         fail(Status::Corruption);
         return;
@@ -766,7 +781,12 @@ void RaftCore::handleInstallSnapshotResponse(const proto::Envelope& envelope,
         envelope.rpc_id() != progress.snapshotRpc) {
         return;
     }
+    progress.snapshotRpc = 0;
     if (!response.accepted()) {
+        // 接收端可能因 CRC/偏移要求重传；能用的 next_offset 直接采纳。
+        if (response.next_offset() <= progress.snapshotData.size()) {
+            progress.snapshotOffset = static_cast<std::size_t>(response.next_offset());
+        }
         return;
     }
     const std::size_t nextOffset =
@@ -778,7 +798,6 @@ void RaftCore::handleInstallSnapshotResponse(const proto::Envelope& envelope,
         progress.snapshotData.clear();
         progress.snapshotOffset = 0;
         progress.snapshotIndex = 0;
-        progress.snapshotRpc = 0;
         sendAppendEntries(envelope.from());
         return;
     }
@@ -815,9 +834,9 @@ void RaftCore::handleInstallSnapshot(const proto::Envelope& envelope,
     const std::size_t total = static_cast<std::size_t>(request.total_size());
     const std::size_t offset = static_cast<std::size_t>(request.offset());
     const std::size_t dataSize = request.data().size();
-    if (index == 0 || request.last_included_term() == 0 || request.snapshot_id().empty() ||
-        total == 0 || total > config_.maxSnapshotBytes || offset > total ||
-        dataSize > total - offset) {
+    if (index == 0 || term == 0 || request.last_included_term() == 0 ||
+        request.last_included_term() > term || request.snapshot_id().empty() || total == 0 ||
+        total > config_.maxSnapshotBytes || offset > total || dataSize > total - offset) {
         response.set_accepted(false);
         response.set_next_offset(0);
         sendResponse(envelope, std::move(response));
@@ -831,50 +850,103 @@ void RaftCore::handleInstallSnapshot(const proto::Envelope& envelope,
         return;
     }
 
-    // 新快照或断点续传：偏移必须衔接，否则要求对端从缓冲区末尾重发。
-    const bool restart = incoming_.id != request.snapshot_id() || incoming_.index != index ||
-                         incoming_.term != request.last_included_term() ||
-                         incoming_.total != total;
-    if (restart) {
-        if (offset != 0) {
+    // 真实存储直接分块落受限临时文件；FakeStorage 等仍走内存兜底。
+    if (storage_.supportsSnapshotStaging()) {
+        SnapshotStageResult staged;
+        const Status stageStatus = storage_.stageSnapshotChunk(request, &staged);
+        if (stageStatus != Status::Ok) {
+            fail(stageStatus);
+            return;
+        }
+        if (!staged.accepted) {
+            response.set_accepted(false);
+            response.set_next_offset(staged.nextOffset);
+            sendResponse(envelope, std::move(response));
+            return;
+        }
+        if (!staged.complete) {
             response.set_accepted(true);
+            response.set_next_offset(staged.nextOffset);
+            sendResponse(envelope, std::move(response));
+            return;
+        }
+        if (staged.data.size() != total) {
+            fail(Status::Corruption);
+            return;
+        }
+        const Status installStatus = installSnapshotData(request, std::move(staged.data));
+        if (installStatus != Status::Ok) {
+            fail(installStatus);
+            return;
+        }
+    } else {
+        // 新快照或断点续传：偏移必须衔接，否则要求对端从缓冲区末尾重发。
+        const bool restart = incoming_.id != request.snapshot_id() || incoming_.index != index ||
+                             incoming_.term != request.last_included_term() ||
+                             incoming_.total != total;
+        if (restart) {
+            if (offset != 0) {
+                response.set_accepted(true);
+                response.set_next_offset(0);
+                sendResponse(envelope, std::move(response));
+                return;
+            }
+            incoming_.id = request.snapshot_id();
+            incoming_.index = index;
+            incoming_.term = request.last_included_term();
+            incoming_.total = total;
+            incoming_.data.clear();
+            incoming_.data.reserve(total);
+        }
+        if (offset != incoming_.data.size()) {
+            response.set_accepted(true);
+            response.set_next_offset(incoming_.data.size());
+            sendResponse(envelope, std::move(response));
+            return;
+        }
+        incoming_.data.append(request.data());
+        if (!request.done()) {
+            // 只有真正 done 才能确认完整；否则即使凑满 total 也必须重置并要求重发。
+            if (incoming_.data.size() == total) {
+                incoming_ = IncomingSnapshot{};
+                response.set_accepted(false);
+                response.set_next_offset(0);
+            } else {
+                response.set_accepted(true);
+                response.set_next_offset(incoming_.data.size());
+            }
+            sendResponse(envelope, std::move(response));
+            return;
+        }
+        if (incoming_.data.size() != total || crc32(incoming_.data) != request.checksum()) {
+            // 校验失败必须整块丢弃，绝不能把可疑字节装入状态机。
+            incoming_ = IncomingSnapshot{};
+            response.set_accepted(false);
             response.set_next_offset(0);
             sendResponse(envelope, std::move(response));
             return;
         }
-        incoming_.id = request.snapshot_id();
-        incoming_.index = index;
-        incoming_.term = request.last_included_term();
-        incoming_.total = total;
-        incoming_.data.clear();
-        incoming_.data.reserve(total);
-    }
-    if (offset != incoming_.data.size()) {
-        response.set_accepted(true);
-        response.set_next_offset(incoming_.data.size());
-        sendResponse(envelope, std::move(response));
-        return;
-    }
-    incoming_.data.append(request.data());
-    if (!request.done()) {
-        // 只有真正 done 才能确认完整；否则即使凑满 total 也要求对端补发结束分块。
-        response.set_accepted(incoming_.data.size() < total);
-        response.set_next_offset(incoming_.data.size());
-        sendResponse(envelope, std::move(response));
-        return;
+        const Status installStatus = installSnapshotData(request, std::move(incoming_.data));
+        incoming_ = IncomingSnapshot{};
+        if (installStatus != Status::Ok) {
+            fail(installStatus);
+            return;
+        }
     }
 
-    if (incoming_.data.size() != total || crc32(incoming_.data) != request.checksum()) {
-        // 校验失败必须整块丢弃，绝不能把可疑字节装入状态机。
-        incoming_ = IncomingSnapshot{};
-        response.set_accepted(false);
-        response.set_next_offset(0);
-        sendResponse(envelope, std::move(response));
-        return;
-    }
+    response.set_accepted(true);
+    response.set_next_offset(total);
+    sendResponse(envelope, std::move(response));
+}
+
+Status RaftCore::installSnapshotData(const proto::InstallSnapshotRequest& request,
+                                         std::string data) {
     if (!config_.restoreSnapshot) {
-        fail(Status::Unavailable);
-        return;
+        return Status::Unavailable;
+    }
+    const Index index = request.last_included_index();
+    if (data.size() != static_cast<std::size_t>(request.total_size())) {
+        return Status::Corruption;
     }
 
     // 保留本地与快照边界任期一致的未提交后缀，否则全部丢弃。
@@ -883,29 +955,25 @@ void RaftCore::handleInstallSnapshot(const proto::Envelope& envelope,
         auto suffix = log_.slice(nextIndexAfter(index),
                                  std::numeric_limits<std::size_t>::max());
         if (suffix.status() != Status::Ok) {
-            fail(Status::Corruption);
-            return;
+            return Status::Corruption;
         }
         retained = std::move(suffix).value();
     }
 
     Snapshot snapshot;
     snapshot.meta = {index, request.last_included_term()};
-    snapshot.data = incoming_.data;
+    snapshot.data = std::move(data);
     Status status = storage_.saveSnapshot(snapshot, retained);
     if (status != Status::Ok) {
-        fail(status);
-        return;
+        return status;
     }
     auto recovered = RaftLog::recover(snapshot.meta, retained);
     if (recovered.status() != Status::Ok) {
-        fail(Status::Corruption);
-        return;
+        return Status::Corruption;
     }
     status = config_.restoreSnapshot(snapshot.data);
     if (status != Status::Ok) {
-        fail(Status::Corruption);
-        return;
+        return Status::Corruption;
     }
     log_ = std::move(recovered).value();
     snapshot_ = std::move(snapshot);
@@ -916,10 +984,7 @@ void RaftCore::handleInstallSnapshot(const proto::Envelope& envelope,
         progress.matchIndex = std::max(progress.matchIndex, index);
         progress.nextIndex = std::max(progress.nextIndex, nextIndexAfter(index));
     }
-
-    response.set_accepted(true);
-    response.set_next_offset(total);
-    sendResponse(envelope, std::move(response));
+    return Status::Ok;
 }
 
 RaftCore::Progress* RaftCore::progressFor(NodeId peer) {

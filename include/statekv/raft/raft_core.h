@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -110,6 +111,8 @@ private:
         Index nextIndex = 1;   ///< 下一条待发送日志，已包含快照偏移。
         Index matchIndex = 0;  ///< 已确认复制到的最高索引。
         std::uint64_t inflightRpc = 0;  ///< 非 0 表示该请求的响应才有效。
+        Index sentThrough = 0;  ///< 在途请求最多能确认到此处，不含等待期间的新提案。
+        std::chrono::steady_clock::time_point retryAt{};
         // Leader 向该 peer 分块传输快照的临时状态。
         std::string snapshotId;
         std::string snapshotData;
@@ -158,10 +161,17 @@ private:
                                const proto::InstallSnapshotRequest& request);
     void handleInstallSnapshotResponse(const proto::Envelope& envelope,
                                        const proto::InstallSnapshotResponse& response);
+    Status installSnapshotData(const proto::InstallSnapshotRequest& request, std::string data);
 
     // 消息与查询辅助。
     bool isPeer(NodeId node) const;
     Progress* progressFor(NodeId peer);
+
+    std::chrono::milliseconds replicationTimeout() const {
+        // 至少留一个心跳间隔用于重试，紧凑配置下仍给响应半个选举周期。
+        return std::max(config_.electionTimeoutMin / 2,
+                        config_.electionTimeoutMin - config_.heartbeatInterval);
+    }
     std::size_t quorum() const noexcept;
     std::chrono::steady_clock::time_point now() const { return clock_.steadyNow(); }
     /// 将已填充的响应消息编码为 Envelope 并回给请求方。

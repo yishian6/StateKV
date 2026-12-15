@@ -7,8 +7,17 @@ StateKV 是一个面向 Linux 的 C++17 分布式键值存储项目，目标是�
 - **P0 已完成**。内存 KV 状态机支持 Get、Put、Delete、CAS 和 Noop。写入使用全局日志索引作为 revision，客户端重试按请求 ID 去重。快照保存应用索引、键值和去重结果，恢复时校验 CRC32。
 - **P1 已完成**。`RaftLog` 负责快照偏移后的逻辑索引、限量切片、冲突后缀替换与压缩；`RaftCore` 完成随机化选举、心跳、投票与任期持久化、`AppendEntries` 冲突回退、仅当前任期日志多数派提交、新 Leader Noop、有序 apply，以及阈值快照与分块 `InstallSnapshot`。
 - **确定性模拟已建立**。`tests/simulation` 用可推进时钟、固定种子网络（延迟/丢包/重复/乱序/分区）和内存 Storage 驱动三节点，覆盖 R01–R10、快照追赶与 100 个固定种子混沌测试；全程检查“同任期至多一主、已提交日志不被覆写、同索引应用内容一致”。
+- **P2 已完成**。新增 `WalCodec`、`Manifest`、`SnapshotStore`、`WalStorage`：单 WAL 文件、HardState/日志批次 fdatasync、尾部截断恢复、中段损坏拒启、代际快照原子发布、受限临时文件接收 `InstallSnapshot`，以及 `wal_dump`。S01–S05 全部通过，真实 `WalStorage` 的落后副本可安装快照并追平。
 
-当前产物是静态库与测试，不包含真实磁盘和网络进程；`FakeStorage` 不是崩溃安全实现，相关结论仅限确定性模拟。三节点 WAL、Server/CLI 分别由 P2、P3 交付。
+当前产物是静态库、测试与离线工具，不包含真实网络进程。快照接收完成后仍会一次性读入完整快照交给存储发布，属于 P3 可优化的峰值内存问题；三节点 Server/CLI 由 P3 交付。
+
+## 磁盘恢复与排查
+
+详细设计见 [P2 技术详解：从 Raft 持久化到崩溃恢复](docs/P2-storage-technical.md)。
+
+启动时以 `manifest` 指定的代为准。若它缺失，只有无代文件的目录或仅含完整初始空 `wal.0` 的目录可以自动初始化。已有投票、日志、其他代或损坏数据时节点拒绝启动。排查时请保留原目录，避免手工删除 WAL 或拼接不同代的文件。
+
+构建后可用 `./build/debug-asan/statekv-wal-dump <数据目录>` 离线检查当前代。工具只读，遇到损坏会返回非零退出码。
 
 ## 构建与测试
 
@@ -36,6 +45,9 @@ ctest --preset debug-asan --output-on-failure --no-tests=error
 | [proto/](proto/) | KV 请求与响应、Raft 消息及快照编码 |
 | [tests/unit/](tests/unit/) | 公共组件、协议、KV 与 RaftLog 单元测试 |
 | [tests/simulation/](tests/simulation/) | Fake 三件套、SimCluster 不变量检查、R01–R10 与混沌测试 |
+| [include/statekv/storage/](include/statekv/storage/) 与 [src/storage/](src/storage/) | WAL Codec、Manifest、快照文件与 WalStorage |
+| [tests/storage_fault/](tests/storage_fault/) | S01–S05 磁盘恢复与快照发布故障注入 |
+| [tools/](tools/) | `statekv-wal-dump` 离线检查工具 |
 
 ## 持续集成与发布
 
