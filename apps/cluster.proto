@@ -1,0 +1,14 @@
+syntax = "proto3";
+package statekv.app;
+
+message Cluster {
+  message Member {
+    uint32 id = 1;
+    string address = 2;
+    uint32 client_port = 3;
+    uint32 raft_port = 4;
+  }
+  repeated Member members = 1;
+  string data_root = 2;
+  uint32 snapshot_entries = 3;
+}

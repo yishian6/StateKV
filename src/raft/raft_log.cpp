@@ -70,6 +70,14 @@ StatusOr<std::vector<proto::LogEntry>> RaftLog::slice(Index from, std::size_t ma
     return StatusOr<std::vector<proto::LogEntry>>(std::move(batch));
 }
 
+StatusOr<proto::LogEntry> RaftLog::entryAt(Index index) const {
+    const Index base = snapshot_.lastIncludedIndex;
+    if (index <= base || index > lastIndex()) {
+        return StatusOr<proto::LogEntry>(Status::NotFound);
+    }
+    return StatusOr<proto::LogEntry>(entries_[index - base - 1]);
+}
+
 Status RaftLog::truncateAndAppend(Index first, std::vector<proto::LogEntry> suffix, Index committed) {
     // step.1 校验截断范围。比较 first - 1 避免 lastIndex() + 1 回绕。
     const Index base = snapshot_.lastIncludedIndex;

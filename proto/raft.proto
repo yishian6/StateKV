@@ -18,6 +18,7 @@ message Envelope {
   RpcMethod method = 3;
   bool response = 4;
   bytes body = 5;  // 按 method 和 response 选择对应的消息类型解码。
+  uint32 from = 6;  // 发送方节点 ID，响应也需要它来归属投票/复制进度。
 }
 
 message RequestVoteRequest {

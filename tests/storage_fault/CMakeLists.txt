@@ -1,0 +1,4 @@
+add_executable(statekv_storage_tests storage_codec_test.cpp snapshot_receiver_test.cpp wal_storage_test.cpp)
+target_include_directories(statekv_storage_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/tests/simulation)
+target_link_libraries(statekv_storage_tests PRIVATE GTest::gtest_main statekv_storage statekv_raft statekv_kv)
+add_test(NAME statekv_storage_tests COMMAND statekv_storage_tests)

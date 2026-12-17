@@ -31,7 +31,9 @@ TEST(StatusOr, CarriesValueOrError) {
     EXPECT_EQ(value.value(), 42);
     EXPECT_EQ(error.status(), Status::NotFound);
     EXPECT_THROW(error.value(), std::bad_optional_access);
-    EXPECT_THROW(StatusOr<int>(Status::Ok), std::invalid_argument);
+    // 用 lambda 包住显式构造，避免部分编译器把函数式转换误解析为声明。
+    const auto constructInvalid = [] { return StatusOr<int>(Status::Ok); };
+    EXPECT_THROW(constructInvalid(), std::invalid_argument);
 }
 
 TEST(UniqueFd, TransfersOwnershipAndClosesReplacedDescriptor) {

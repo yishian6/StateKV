@@ -22,6 +22,18 @@ proto::LogEntry entry(Index index, Term term) {
     return item;
 }
 
+TEST(RaftLog, EntryAtRejectsCompressedAndOutOfRangeIndices) {
+    auto recovered = RaftLog::recover({2, 1}, {entry(3, 2)});
+    ASSERT_EQ(recovered.status(), Status::Ok);
+    const auto& log = recovered.value();
+    EXPECT_EQ(log.entryAt(1).status(), Status::NotFound);
+    EXPECT_EQ(log.entryAt(2).status(), Status::NotFound);
+    EXPECT_EQ(log.entryAt(4).status(), Status::NotFound);
+    const auto current = log.entryAt(3);
+    ASSERT_EQ(current.status(), Status::Ok);
+    EXPECT_EQ(current.value().term(), 2U);
+}
+
 TEST(RaftLog, EmptyLogHasVirtualPredecessor) {
     RaftLog log;
     EXPECT_EQ(log.lastIndex(), 0U);

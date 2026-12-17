@@ -32,6 +32,7 @@ TEST(Proto, RaftRoundTripPreservesBinaryCommandAndClientIdentity) {
     *entry->mutable_command() = command;
     proto::Envelope envelope;
     envelope.set_rpc_id(123);
+    envelope.set_from(7);
     envelope.set_method(proto::RPC_METHOD_APPEND_ENTRIES);
     ASSERT_TRUE(append.SerializeToString(envelope.mutable_body()));
 
@@ -40,6 +41,7 @@ TEST(Proto, RaftRoundTripPreservesBinaryCommandAndClientIdentity) {
     ASSERT_TRUE(append.ParseFromString(decoded.body()));
     // 将连接序号和业务序号设为不同值，验证经过多层编解码后仍独立。
     EXPECT_EQ(decoded.rpc_id(), 123U);
+    EXPECT_EQ(decoded.from(), 7U);
     ASSERT_EQ(append.entries_size(), 1);
     EXPECT_EQ(append.entries(0).index(), 11U);
     EXPECT_EQ(append.entries(0).command().request_id(), 9U);

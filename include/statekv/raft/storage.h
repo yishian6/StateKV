@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,15 @@ struct RecoveryState {
     HardState hardState;
     Snapshot snapshot;
     std::vector<proto::LogEntry> entries;  ///< 必须从 snapshot.meta.lastIncludedIndex 的下一位置开始。
+};
+
+/// 存储层流式接收快照分块的结果。
+struct SnapshotStageResult {
+    bool accepted = false;
+    bool complete = false;
+    std::size_t nextOffset = 0;
+    /// 仅 complete=true 时有效；完整快照字节（存储层已完成 CRC 校验）。
+    std::string data;
 };
 
 /**
@@ -63,6 +73,23 @@ public:
 
     /// 返回同一持久化视图。调用方从快照索引恢复初始应用及提交边界。
     [[nodiscard]] virtual StatusOr<RecoveryState> recover() = 0;
+
+    /**
+     * @brief 是否支持把 InstallSnapshot 分块直接落到受限临时文件。
+     * @details 默认 false，RaftCore 会退回内存聚合；真实存储应覆盖为 true。
+     */
+    virtual bool supportsSnapshotStaging() const { return false; }
+
+    /**
+     * @brief 接收一个快照分块。
+     * @param result accepted/nextOffset/complete/data；complete 时 data 为完整快照。
+     * @return 仅 I/O 失败返回非 Ok；协议偏移/CRC 问题通过 accepted=false 表达。
+     * @note 实现必须限制 total_size，且只接受相邻 offset；调用方仍负责 term/leader 校验。
+     */
+    virtual Status stageSnapshotChunk(const proto::InstallSnapshotRequest&,
+                                     SnapshotStageResult*) {
+        return Status::Unavailable;
+    }
 };
 
 }  // namespace statekv
