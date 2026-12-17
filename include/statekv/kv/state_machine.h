@@ -1,0 +1,98 @@
+/**
+ * @file state_machine.h
+ * @brief 定义 V4 业务状态机：按已提交日志顺序应用命令，
+ * 并在同一批次中持久化业务数据、写去重记录与应用进度。
+ */
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+
+#include "statekv/common/status.h"
+#include "statekv/common/types.h"
+
+namespace rocksdb {
+class DB;
+}
+
+namespace statekv {
+
+inline constexpr std::uint32_t kCommandFormatVersion = 1;
+inline constexpr std::size_t kMaxKeyBytes = 256;
+inline constexpr std::size_t kMaxValueBytes = 64U * 1024U;
+inline constexpr std::size_t kMaxClientIdBytes = 128;
+
+/// 单个键的业务值与最近一次成功修改的日志索引。
+struct ValueEntry {
+    std::string value;
+    std::uint64_t revision = 0;
+};
+
+/// 一次 apply 的可预期业务结果；格式或索引等内部错误通过 StatusOr 返回。
+struct ApplyResult {
+    Status status = Status::Ok;
+    std::string value;
+    std::uint64_t revision = 0;
+};
+
+/**
+ * @brief 单所有者 KV 状态机。
+ *
+ * 必须由同一个逻辑线程顺序调用 apply；内部不添加业务互斥锁。
+ * apply 成功返回后，业务数据、去重记录和 applied_index 都已同步写入 RocksDB。
+ */
+class KVStateMachine {
+public:
+    struct Options {
+        std::string db_path;                     ///< 节点独立的 state_db 目录。
+        std::size_t max_clients = 1024;          ///< 允许注册的 client 数量上限。
+        /**
+         * @brief 批次写入前的测试注入点。
+         *
+         * 返回非 Ok 时本次 apply 以该状态失败，不修改数据库、去重计数和应用进度。
+         * 生产路径保持为空。
+         */
+        std::function<Status()> before_batch_write;
+        std::size_t batch_byte_limit = 0;  ///< 测试批次构造失败，0 使用 RocksDB 默认无限制。
+    };
+
+    /**
+     * @brief 打开或创建状态数据库，校验格式并恢复应用进度与 client 计数。
+     * @return 失败时返回 Corruption（元数据缺失、格式损坏）或 Unavailable（无法打开数据库）。
+     */
+    static StatusOr<std::unique_ptr<KVStateMachine>> open(Options options);
+
+    ~KVStateMachine();
+    KVStateMachine(const KVStateMachine&) = delete;
+    KVStateMachine& operator=(const KVStateMachine&) = delete;
+
+    /**
+     * @brief 应用一条已提交命令。
+     * @param index 必须等于当前 applied_index + 1。
+     * @param command 序列化的 statekv.v4.Command。
+     * @return 业务结果；索引不连续、命令无法解析或字段不合法时返回 Corruption，
+     *         且不推进应用进度。重复请求、CAS 冲突等业务结果通过 ApplyResult 返回。
+     * @note client 的连续序号规则：新 client 必须从 1 开始；跳号、旧号或同号不同摘要
+     *       只返回业务失败，不更新去重记录。达到 max_clients 时新 client 返回 Busy。
+     */
+    StatusOr<ApplyResult> apply(Index index, const std::string& command);
+
+    /// 最近一次成功批次写入后的 applied_index。
+    Index appliedIndex() const noexcept { return applied_index_; }
+
+private:
+    KVStateMachine(std::unique_ptr<rocksdb::DB> db, Options options);
+
+    std::unique_ptr<rocksdb::DB> db_;
+    std::size_t max_clients_;
+    std::function<Status()> before_batch_write_;
+    std::size_t batch_byte_limit_;
+    Index applied_index_ = 0;
+    std::uint64_t client_count_ = 0;
+};
+
+}  // namespace statekv
