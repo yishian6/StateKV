@@ -2,7 +2,21 @@
 
 StateKV 是一个面向 Linux 的 C++17 分布式键值存储项目，目标是在固定三节点上用 Raft 提供强一致的读写和 CAS。日常开发在 `dev_zjh` 分支进行。
 
-## 当前进度
+## V4 依赖集成验证
+
+C++17 验收程序位于 `tests/m0`，默认关闭。需要本地安装前缀 `third_party/install` 中的 brpc 1.18.0、RocksDB 10.6.2、NuRaft 3.0.0，以及 `third_party/NuRaft-3.0.0/examples` 源码。本机验证使用 Protobuf 3.6.1。自定义位置可设置 `STATEKV_DEPS` 和 `NURAFT_EXAMPLES`。
+
+```bash
+cmake --preset release -DSTATEKV_BUILD_M0=ON
+cmake --build --preset release --target statekv_m0 -j2
+ctest --test-dir build/release -R statekv_m0 -V
+```
+
+`statekv_m0_raft` 验证单节点内存日志的异步提交与快照。`statekv_m0` 在同一个程序中依次验证 NuRaft 和 brpc 回环写库，再由另一进程只读重开 RocksDB。两条路径独立运行，RPC 请求尚未经过 Raft。
+
+三个构建预设均默认使用 2 个并行任务。切换到 `debug-tsan` 时，联合测试会把以 PIC 编译的 `libbrpc.a` 单独链接为 `libm0_brpc.so`。仅该测试使用 `tests/m0/brpc-tsan.supp` 排除从这个未插桩库内部发起的拦截调用。StateKV 服务、回调及生成的 Protobuf 代码仍开启 TSan。独立的 NuRaft 测试不链接 brpc。要查看未过滤的第三方报告，可在未设置 `TSAN_OPTIONS` 的环境中运行 `python3 tests/m0/run.py build/debug-tsan/tests/m0/statekv_m0`。
+
+## 原生 Raft 实现进度
 
 - **P0 已完成**。内存 KV 状态机支持 Get、Put、Delete、CAS 和 Noop。写入使用全局日志索引作为 revision，客户端重试按请求 ID 去重。快照保存应用索引、键值和去重结果，恢复时校验 CRC32。
 - **P1 已完成**。`RaftLog` 负责快照偏移后的逻辑索引、限量切片、冲突后缀替换与压缩；`RaftCore` 完成随机化选举、心跳、投票与任期持久化、`AppendEntries` 冲突回退、仅当前任期日志多数派提交、新 Leader Noop、有序 apply，以及阈值快照与分块 `InstallSnapshot`。
@@ -31,7 +45,7 @@ sudo apt-get install -y g++ cmake ninja-build python3 libboost-dev protobuf-comp
 git clone --branch dev_zjh https://github.com/yishian6/StateKV.git
 cd StateKV
 cmake --preset debug-asan
-cmake --build --preset debug-asan -j
+cmake --build --preset debug-asan -j2
 ctest --preset debug-asan --output-on-failure --no-tests=error
 ```
 
