@@ -53,15 +53,18 @@
   "buildPresets": [
     {
       "name": "debug-asan",
-      "configurePreset": "debug-asan"
+      "configurePreset": "debug-asan",
+      "jobs": 2
     },
     {
       "name": "debug-tsan",
-      "configurePreset": "debug-tsan"
+      "configurePreset": "debug-tsan",
+      "jobs": 2
     },
     {
       "name": "release",
-      "configurePreset": "release"
+      "configurePreset": "release",
+      "jobs": 2
     }
   ],
   "testPresets": [
