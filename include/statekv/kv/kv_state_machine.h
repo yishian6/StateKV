@@ -23,6 +23,8 @@ namespace statekv {
  */
 class KVStateMachine {
 public:
+    /// 服务端提案前与状态机应用时共用的格式检查。
+    static bool validRequest(const proto::KvRequest& request);
     /**
      * @brief 应用业务命令并返回该请求的结果。
      * @param index 待应用的已提交索引，必须紧接 lastApplied()。

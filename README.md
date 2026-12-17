@@ -9,7 +9,11 @@ StateKV 是一个面向 Linux 的 C++17 分布式键值存储项目，目标是�
 - **确定性模拟已建立**。`tests/simulation` 用可推进时钟、固定种子网络（延迟/丢包/重复/乱序/分区）和内存 Storage 驱动三节点，覆盖 R01–R10、快照追赶与 100 个固定种子混沌测试；全程检查“同任期至多一主、已提交日志不被覆写、同索引应用内容一致”。
 - **P2 已完成**。新增 `WalCodec`、`Manifest`、`SnapshotStore`、`WalStorage`：单 WAL 文件、HardState/日志批次 fdatasync、尾部截断恢复、中段损坏拒启、代际快照原子发布、受限临时文件接收 `InstallSnapshot`，以及 `wal_dump`。S01–S05 全部通过，真实 `WalStorage` 的落后副本可安装快照并追平。
 
-当前产物是静态库、测试与离线工具，不包含真实网络进程。快照接收完成后仍会一次性读入完整快照交给存储发布，属于 P3 可优化的峰值内存问题；三节点 Server/CLI 由 P3 交付。
+- **P3 网络层**。Boost.Asio 已支持 TCP 分帧、异步长连接、按连接匹配 RPC、超时重连和有界写队列。
+
+- **P3 服务端组装**。每个 Node 独占一组 I/O 和 Raft 线程，使用独立的客户端与共识队列。集成测试通过本机 TCP 连接三个进程内节点和独立 WAL 目录。
+
+- **P3 三进程集群**。提供服务端、CLI、启停脚本及 Leader 崩溃后重新选主的进程级测试。默认仅用于本机实验，尚无认证、TLS 或自动寻主 SDK。
 
 ## 磁盘恢复与排查
 
@@ -19,11 +23,11 @@ StateKV 是一个面向 Linux 的 C++17 分布式键值存储项目，目标是�
 
 ## 构建与测试
 
-需要 Linux、支持 C++17 和 Sanitizer 的编译器、CMake 3.20+、Ninja、Protobuf 编译器及开发库、GoogleTest 和 spdlog。Ubuntu 24.04 可安装以下依赖：
+需要 Linux、支持 C++17 和 Sanitizer 的编译器、CMake 3.20+、Ninja、Boost.Asio、Python 3.8+、Protobuf 编译器及开发库、GoogleTest 和 spdlog。Ubuntu 24.04 可安装以下依赖：
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y g++ cmake ninja-build protobuf-compiler libprotobuf-dev libgtest-dev libspdlog-dev
+sudo apt-get install -y g++ cmake ninja-build python3 libboost-dev protobuf-compiler libprotobuf-dev libgtest-dev libspdlog-dev
 git clone --branch dev_zjh https://github.com/yishian6/StateKV.git
 cd StateKV
 cmake --preset debug-asan
@@ -32,6 +36,35 @@ ctest --preset debug-asan --output-on-failure --no-tests=error
 ```
 
 将上述三条构建和测试命令中的预设分别替换为 `debug-tsan` 或 `release`，可运行线程检测或发布配置验证。构建产物位于 `build/<预设名>/`。
+
+## 启动本机三节点
+
+从仓库根目录执行。默认使用 [cluster.textproto](config/cluster.textproto)，节点编号为 1、2、3，KV 端口为 7101–7103，共识端口为 7201–7203。三个进程启动完成后还需要等待选举。
+
+```bash
+./scripts/start_cluster.sh
+cli=./build/debug-asan/statekv-cli
+"$cli" --node 1 get demo
+```
+
+若返回 `KV_STATUS_NOT_LEADER`，按 `leader_hint` 指定的节点重试。选举期间提示可能为空。以下示例假设 Leader 是节点 2，CAS 要使用刚读到的实际 revision。
+
+```bash
+leader=2
+"$cli" --node "$leader" put demo first
+"$cli" --node "$leader" get demo
+# 若上一步返回 revision=5
+"$cli" --node "$leader" cas demo 5 second
+"$cli" --node "$leader" delete demo
+./scripts/stop_cluster.sh
+```
+
+- 默认每次调用使用新客户端 ID，去重表最多保留 1024 个客户端。连续使用时可指定 `--client-id demo-client --request-id 1`，按客户端从 1 连续编号。GET 和 CAS 冲突同样占用编号。结果未知时用原编号和相同参数重试。
+- CLI 成功退出码为 0，业务非成功为 3，参数或通信错误为 1。连接失败或超时不能证明已发送的写入未生效。
+- 脚本支持 `--bin-dir build/release`、`--config FILE` 和 `--run-dir DIR`。启动与停止使用相同参数。CLI 使用自定义配置时同样传入 `--config FILE`。相对 data_root 按配置文件所在目录解析。
+- 默认日志与 PID 记录在 `data/run/`，节点数据在 `data/node1/` 至 `data/node3/`。重复启动会跳过已有进程，停止保留磁盘数据。每个目录同时只允许一个 WalStorage 写入者。
+- 前台运行单个进程可执行 `./build/debug-asan/statekv-server --config config/cluster.textproto --node 1`。脚本仅管理自己记录的进程。
+- 使用 `ctest --preset debug-asan -R statekv_process_cluster -V` 复现故障切换。测试使用独立临时目录和动态回环端口，强制终止测试集群的 Leader 并验证重选、重试、写入及副本恢复。
 
 ## 代码入口
 
@@ -45,6 +78,9 @@ ctest --preset debug-asan --output-on-failure --no-tests=error
 | [tests/simulation/](tests/simulation/) | Fake 三件套、SimCluster 不变量检查、R01–R10 与混沌测试 |
 | [include/statekv/storage/](include/statekv/storage/) 与 [src/storage/](src/storage/) | WAL Codec、Manifest、快照文件与 WalStorage |
 | [tests/storage_fault/](tests/storage_fault/) | S01–S05 磁盘恢复与快照发布故障注入 |
+| [src/net/](src/net/) 与 [src/server/](src/server/) | TCP RPC、双线程调度、KV 服务 |
+| [apps/](apps/) 与 [scripts/](scripts/) | 配置解析、服务端、CLI、集群管理 |
+| [tests/integration/](tests/integration/) | 真实 TCP、背压、三进程故障转移 |
 | [tools/](tools/) | `statekv-wal-dump` 离线检查工具 |
 
 ## 持续集成与发布

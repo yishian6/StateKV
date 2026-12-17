@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <limits>
 #include <string_view>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
@@ -144,7 +145,8 @@ StatusOr<std::unique_ptr<WalStorage>> WalStorage::open(std::string dataDir) {
         return StatusOr<std::unique_ptr<WalStorage>>(status);
     }
     UniqueFd dirFd(::open(dataDir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    if (!dirFd) {
+    // 在清理临时文件或恢复 WAL 前独占目录。描述符关闭时由内核释放。
+    if (!dirFd || ::flock(dirFd.get(), LOCK_EX | LOCK_NB) != 0) {
         return StatusOr<std::unique_ptr<WalStorage>>(Status::Unavailable);
     }
     auto storage = std::make_unique<WalStorage>(OpenKey{}, std::move(dataDir), std::move(dirFd));

@@ -92,6 +92,18 @@ TEST(WalStorage, WritesAndRecoversHardStateAndLogBatches) {
     EXPECT_EQ(state.entries[2].term(), 2U);
 }
 
+TEST(WalStorage, ExclusiveDirectoryLockPrecedesRecovery) {
+    test::TempDir dir;
+    auto first = openStorage(dir.path());
+    ASSERT_NE(first, nullptr);
+    test::writeBytes(dir.file("wal.1.tmp"), "active");
+    EXPECT_EQ(WalStorage::open(dir.path()).status(), Status::Unavailable);
+    EXPECT_EQ(test::readBytes(dir.file("wal.1.tmp")), "active");
+    first.reset();
+    EXPECT_NE(openStorage(dir.path()), nullptr);
+    EXPECT_FALSE(std::filesystem::exists(dir.file("wal.1.tmp")));
+}
+
 TEST(WalStorage, BatchReplacesSuffixAtomically) {
     test::TempDir dir;
     auto storage = openStorage(dir.path());

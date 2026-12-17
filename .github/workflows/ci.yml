@@ -21,7 +21,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build libgtest-dev libprotobuf-dev protobuf-compiler libspdlog-dev
+          sudo apt-get install -y ninja-build libboost-dev libgtest-dev libprotobuf-dev protobuf-compiler libspdlog-dev
       - name: Verify local documents are excluded
         run: test -z "$(git ls-files -- docs/ doc/)"
       - run: cmake --preset ${{ matrix.preset }}
@@ -40,7 +40,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build libgtest-dev libprotobuf-dev protobuf-compiler libspdlog-dev
+          sudo apt-get install -y ninja-build libboost-dev libgtest-dev libprotobuf-dev protobuf-compiler libspdlog-dev
       - run: cmake --preset release
       - run: cmake --build --preset release --parallel
       - run: ctest --preset release --output-on-failure --no-tests=error

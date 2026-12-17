@@ -1,0 +1,6 @@
+# Relative to this file. Each node owns a separate node<N> directory.
+data_root: "../data"
+snapshot_entries: 1024
+members { id: 1 address: "127.0.0.1" client_port: 7101 raft_port: 7201 }
+members { id: 2 address: "127.0.0.1" client_port: 7102 raft_port: 7202 }
+members { id: 3 address: "127.0.0.1" client_port: 7103 raft_port: 7203 }

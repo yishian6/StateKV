@@ -34,7 +34,9 @@ bool validKey(const std::string& key) {
     return !key.empty() && key.size() <= maxKeyBytes;
 }
 
-bool validRequest(const proto::KvRequest& request) {
+}  // namespace
+
+bool KVStateMachine::validRequest(const proto::KvRequest& request) {
     // P0 还没有 TTL 应用语义。拒绝非零 TTL，避免请求被当作永久写入。
     if (request.client_id().empty() || request.client_id().size() > maxClientIdBytes ||
         request.request_id() == 0 || !validKey(request.key()) ||
@@ -56,6 +58,7 @@ bool validRequest(const proto::KvRequest& request) {
     }
 }
 
+namespace {
 bool sameCommand(const proto::KvRequest& left, const proto::KvRequest& right) {
     // 调用方已匹配 client_id 和 request_id。直接比较逻辑字段，避免摘要碰撞。
     return left.op() == right.op() && left.key() == right.key() &&
