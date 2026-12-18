@@ -1,4 +1,0 @@
-add_executable(statekv_sim_tests raft_sim_test.cpp)
-target_include_directories(statekv_sim_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(statekv_sim_tests PRIVATE GTest::gtest_main statekv_raft statekv_kv)
-add_test(NAME statekv_sim_tests COMMAND statekv_sim_tests)

@@ -1,0 +1,474 @@
+/**
+ * @file state_machine.cpp
+ * @brief 实现 V4 状态机：确定性 apply、写去重与同批持久化。
+ */
+
+#include "statekv/kv/state_machine.h"
+
+#include <array>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+
+#include <rocksdb/db.h>
+#include <rocksdb/iterator.h>
+#include <rocksdb/options.h>
+#include <rocksdb/write_batch.h>
+
+#include <openssl/evp.h>
+
+#include "command.pb.h"
+
+namespace statekv {
+namespace {
+
+// 版本 2 使用完整 SHA-256；不能从旧 CRC32 恢复原命令。
+constexpr std::uint8_t kRecordVersion = 2;
+constexpr std::size_t kDigestBytes = 32;
+using Digest = std::array<unsigned char, kDigestBytes>;
+constexpr char kMetaPrefix = '\x00';
+constexpr char kDataPrefix = '\x01';
+constexpr char kDedupPrefix = '\x02';
+
+// 内部记录的字段顺序在解码时逐个校验，版本变化必须同步修改记录版本。
+void AppendUint32(std::string& out, std::uint32_t value) {
+    for (int byte = 0; byte < 4; ++byte) {
+        out.push_back(static_cast<char>(value & 0xffU));
+        value >>= 8;
+    }
+}
+
+void AppendUint64(std::string& out, std::uint64_t value) {
+    for (int byte = 0; byte < 8; ++byte) {
+        out.push_back(static_cast<char>(value & 0xffU));
+        value >>= 8;
+    }
+}
+
+bool ReadUint32(std::string_view bytes, std::size_t& offset, std::uint32_t& value) {
+    if (offset > bytes.size() || bytes.size() - offset < 4) {
+        return false;
+    }
+    value = 0;
+    for (int byte = 0; byte < 4; ++byte) {
+        const auto current = static_cast<unsigned char>(bytes[offset + byte]);
+        value |= static_cast<std::uint32_t>(current) << (8 * byte);
+    }
+    offset += 4;
+    return true;
+}
+
+bool ReadUint64(std::string_view bytes, std::size_t& offset, std::uint64_t& value) {
+    if (offset > bytes.size() || bytes.size() - offset < 8) {
+        return false;
+    }
+    value = 0;
+    for (int byte = 0; byte < 8; ++byte) {
+        const auto current = static_cast<unsigned char>(bytes[offset + byte]);
+        value |= static_cast<std::uint64_t>(current) << (8 * byte);
+    }
+    offset += 8;
+    return true;
+}
+
+bool AppendBytes(std::string& out, std::string_view bytes) {
+    if (bytes.size() > std::numeric_limits<std::uint32_t>::max()) {
+        return false;
+    }
+    AppendUint32(out, static_cast<std::uint32_t>(bytes.size()));
+    out.append(bytes);
+    return true;
+}
+
+std::string MetaKey() { return std::string(1, kMetaPrefix); }
+
+std::string DataKey(std::string_view key) {
+    std::string result(1, kDataPrefix);
+    result.append(key);
+    return result;
+}
+
+std::string DedupKey(std::string_view client_id) {
+    std::string result(1, kDedupPrefix);
+    result.append(client_id);
+    return result;
+}
+
+struct ClientRecord {
+    std::uint64_t last_request_id = 0;
+    Digest digest{};
+    ApplyResult result;
+};
+
+std::string EncodeMeta(Index applied_index, std::uint64_t client_count) {
+    std::string out;
+    out.push_back(static_cast<char>(kRecordVersion));
+    AppendUint64(out, applied_index);
+    AppendUint64(out, client_count);
+    return out;
+}
+
+bool DecodeMeta(std::string_view bytes, Index& applied_index, std::uint64_t& client_count) {
+    if (bytes.size() != 17 || static_cast<unsigned char>(bytes[0]) != kRecordVersion) {
+        return false;
+    }
+    std::size_t offset = 1;
+    return ReadUint64(bytes, offset, applied_index) &&
+           ReadUint64(bytes, offset, client_count) && offset == bytes.size();
+}
+
+std::string EncodeValue(const ValueEntry& entry) {
+    std::string out;
+    out.push_back(static_cast<char>(kRecordVersion));
+    AppendUint64(out, entry.revision);
+    out.append(entry.value);
+    return out;
+}
+
+bool DecodeValue(std::string_view bytes, ValueEntry& entry) {
+    if (bytes.size() < 9 || bytes.size() - 9 > kMaxValueBytes ||
+        static_cast<unsigned char>(bytes[0]) != kRecordVersion) {
+        return false;
+    }
+    std::size_t offset = 1;
+    if (!ReadUint64(bytes, offset, entry.revision) || entry.revision == 0) {
+        return false;
+    }
+    entry.value.assign(bytes.data() + offset, bytes.size() - offset);
+    return true;
+}
+
+bool EncodeClientRecord(const ClientRecord& record, std::string& out) {
+    out.push_back(static_cast<char>(kRecordVersion));
+    AppendUint64(out, record.last_request_id);
+    out.append(reinterpret_cast<const char*>(record.digest.data()), record.digest.size());
+    out.push_back(static_cast<char>(record.result.status));
+    AppendUint64(out, record.result.revision);
+    return AppendBytes(out, record.result.value);
+}
+
+bool DecodeClientRecord(std::string_view bytes, ClientRecord& record) {
+    if (bytes.size() < 1 + 8 + record.digest.size() + 1 + 8 + 4 ||
+        static_cast<unsigned char>(bytes[0]) != kRecordVersion) {
+        return false;
+    }
+    std::size_t offset = 1;
+    if (!ReadUint64(bytes, offset, record.last_request_id) || record.last_request_id == 0) {
+        return false;
+    }
+    bytes.copy(reinterpret_cast<char*>(record.digest.data()), record.digest.size(), offset);
+    offset += record.digest.size();
+    const auto status = static_cast<unsigned char>(bytes[offset]);
+    ++offset;
+    // 仅执行过的写请求可以产生可重放的结果，内部错误不能进入去重表。
+    if (status != static_cast<unsigned char>(Status::Ok) &&
+        status != static_cast<unsigned char>(Status::NotFound) &&
+        status != static_cast<unsigned char>(Status::Conflict)) {
+        return false;
+    }
+    record.result.status = static_cast<Status>(status);
+    if (!ReadUint64(bytes, offset, record.result.revision)) {
+        return false;
+    }
+    std::uint32_t value_size = 0;
+    if (!ReadUint32(bytes, offset, value_size) || value_size > kMaxValueBytes ||
+        bytes.size() - offset != value_size) {
+        return false;
+    }
+    record.result.value.assign(bytes.data() + offset, value_size);
+    return true;
+}
+
+bool CommandDigest(const statekv::v4::Command& command, Digest& digest) {
+    std::string canonical;
+    canonical.reserve(36 + command.key().size() + command.value().size() + command.client_id().size());
+    AppendUint32(canonical, command.format_version());
+    AppendUint32(canonical, static_cast<std::uint32_t>(command.op()));
+    if (!AppendBytes(canonical, command.key()) || !AppendBytes(canonical, command.value()) ||
+        !AppendBytes(canonical, command.client_id())) {
+        return false;
+    }
+    AppendUint64(canonical, command.request_id());
+    AppendUint64(canonical, command.expected_revision());
+    unsigned int digest_size = 0;
+    return EVP_Digest(canonical.data(), canonical.size(), digest.data(), &digest_size,
+                      EVP_sha256(), nullptr) == 1 &&
+           digest_size == digest.size();
+}
+
+Status ReadRaw(rocksdb::DB& db, const std::string& key, std::string& bytes, bool& found) {
+    const auto status = db.Get(rocksdb::ReadOptions(), key, &bytes);
+    if (status.IsNotFound()) {
+        found = false;
+        return Status::Ok;
+    }
+    if (!status.ok()) {
+        return Status::Unavailable;
+    }
+    found = true;
+    return Status::Ok;
+}
+
+Status ReadValue(rocksdb::DB& db, std::string_view key, ValueEntry& entry, bool& found) {
+    std::string bytes;
+    const auto status = ReadRaw(db, DataKey(key), bytes, found);
+    if (status != Status::Ok || !found) {
+        return status;
+    }
+    return DecodeValue(bytes, entry) ? Status::Ok : Status::Corruption;
+}
+
+Status ReadClientRecord(rocksdb::DB& db, std::string_view client_id, ClientRecord& record,
+                        bool& found) {
+    std::string bytes;
+    const auto status = ReadRaw(db, DedupKey(client_id), bytes, found);
+    if (status != Status::Ok || !found) {
+        return status;
+    }
+    return DecodeClientRecord(bytes, record) ? Status::Ok : Status::Corruption;
+}
+
+Status ExecuteWrite(const statekv::v4::Command& command, Index index, rocksdb::DB& db,
+                    rocksdb::WriteBatch& batch, ApplyResult& result) {
+    ValueEntry existing;
+    bool found = false;
+    const auto status = ReadValue(db, command.key(), existing, found);
+    if (status != Status::Ok) {
+        return status;
+    }
+
+    switch (command.op()) {
+        case statekv::v4::Command::OP_PUT:
+            result.status = Status::Ok;
+            result.revision = index;
+            if (!batch.Put(DataKey(command.key()), EncodeValue({command.value(), index})).ok()) {
+                return Status::Unavailable;
+            }
+            return Status::Ok;
+        case statekv::v4::Command::OP_DELETE:
+            if (!found) {
+                result.status = Status::NotFound;
+                return Status::Ok;
+            }
+            result.status = Status::Ok;
+            result.revision = index;
+            if (!batch.Delete(DataKey(command.key())).ok()) {
+                return Status::Unavailable;
+            }
+            return Status::Ok;
+        case statekv::v4::Command::OP_CAS: {
+            // step.1 仅在 apply 阶段用当前版本判断 CAS，0 表示仅当键不存在时创建。
+            const bool matched =
+                command.expected_revision() == 0
+                    ? !found
+                    : found && existing.revision == command.expected_revision();
+            if (matched) {
+                result.status = Status::Ok;
+                result.revision = index;
+                if (!batch.Put(DataKey(command.key()), EncodeValue({command.value(), index})).ok()) {
+                    return Status::Unavailable;
+                }
+            } else {
+                result.status = Status::Conflict;
+                // 返回当前业务版本，供客户端重新读取后再决定是否发起新请求。
+                result.revision = found ? existing.revision : 0;
+            }
+            return Status::Ok;
+        }
+        default:
+            return Status::Corruption;
+    }
+}
+
+}  // namespace
+
+KVStateMachine::KVStateMachine(std::unique_ptr<rocksdb::DB> db, Options options)
+    : db_(std::move(db)),
+      max_clients_(options.max_clients),
+      before_batch_write_(std::move(options.before_batch_write)),
+      batch_byte_limit_(options.batch_byte_limit) {}
+
+KVStateMachine::~KVStateMachine() = default;
+
+StatusOr<std::unique_ptr<KVStateMachine>> KVStateMachine::open(Options options) {
+    if (options.db_path.empty()) {
+        return StatusOr<std::unique_ptr<KVStateMachine>>(Status::InvalidRequest);
+    }
+
+    rocksdb::Options db_options;
+    db_options.create_if_missing = true;
+    std::unique_ptr<rocksdb::DB> db;
+    const auto open_status = rocksdb::DB::Open(db_options, options.db_path, &db);
+    if (!open_status.ok()) {
+        return StatusOr<std::unique_ptr<KVStateMachine>>(Status::Unavailable);
+    }
+
+    Index applied_index = 0;
+    std::uint64_t client_count = 0;
+    std::string meta_bytes;
+    const auto meta_status = db->Get(rocksdb::ReadOptions(), MetaKey(), &meta_bytes);
+    if (meta_status.ok()) {
+        if (!DecodeMeta(meta_bytes, applied_index, client_count)) {
+            return StatusOr<std::unique_ptr<KVStateMachine>>(Status::Corruption);
+        }
+    } else if (meta_status.IsNotFound()) {
+        // 空库才允许首次初始化；存在任何业务/去重数据但缺少元数据，不能静默重建。
+        std::unique_ptr<rocksdb::Iterator> iterator(db->NewIterator(rocksdb::ReadOptions()));
+        iterator->SeekToFirst();
+        if (iterator->Valid()) {
+            return StatusOr<std::unique_ptr<KVStateMachine>>(Status::Corruption);
+        }
+        if (!iterator->status().ok()) {
+            return StatusOr<std::unique_ptr<KVStateMachine>>(Status::Unavailable);
+        }
+    } else {
+        return StatusOr<std::unique_ptr<KVStateMachine>>(Status::Unavailable);
+    }
+
+    auto machine =
+        std::unique_ptr<KVStateMachine>(new KVStateMachine(std::move(db), std::move(options)));
+    machine->applied_index_ = applied_index;
+    machine->client_count_ = client_count;
+    return StatusOr<std::unique_ptr<KVStateMachine>>(std::move(machine));
+}
+
+StatusOr<ApplyResult> KVStateMachine::apply(Index index, const std::string& bytes) {
+    if (index == 0 || index != applied_index_ + 1) {
+        return StatusOr<ApplyResult>(Status::Corruption);
+    }
+
+    statekv::v4::Command command;
+    if (!command.ParseFromString(bytes) || command.format_version() != kCommandFormatVersion ||
+        command.key().size() > kMaxKeyBytes || command.value().size() > kMaxValueBytes ||
+        command.client_id().size() > kMaxClientIdBytes) {
+        return StatusOr<ApplyResult>(Status::Corruption);
+    }
+
+    switch (command.op()) {
+        case statekv::v4::Command::OP_GET:
+            if (command.key().empty()) {
+                return StatusOr<ApplyResult>(Status::Corruption);
+            }
+            break;
+        case statekv::v4::Command::OP_NOOP:
+            break;
+        case statekv::v4::Command::OP_PUT:
+        case statekv::v4::Command::OP_DELETE:
+        case statekv::v4::Command::OP_CAS:
+            if (command.key().empty() || command.client_id().empty() ||
+                command.request_id() == 0) {
+                return StatusOr<ApplyResult>(Status::Corruption);
+            }
+            break;
+        default:
+            return StatusOr<ApplyResult>(Status::Corruption);
+    }
+
+    rocksdb::WriteBatch batch;
+    batch.SetMaxBytes(batch_byte_limit_);
+    ApplyResult result;
+    std::uint64_t next_client_count = client_count_;
+
+    if (command.op() == statekv::v4::Command::OP_GET) {
+        ValueEntry entry;
+        bool found = false;
+        const auto status = ReadValue(*db_, command.key(), entry, found);
+        if (status != Status::Ok) {
+            return StatusOr<ApplyResult>(status);
+        }
+        if (found) {
+            result.status = Status::Ok;
+            result.value = std::move(entry.value);
+            result.revision = entry.revision;
+        } else {
+            result.status = Status::NotFound;
+        }
+    } else if (command.op() == statekv::v4::Command::OP_NOOP) {
+        result.status = Status::Ok;
+    } else {
+        // step.1 只有外部写检查 client 序号与摘要；Get/Noop 不进入去重表。
+        Digest digest{};
+        if (!CommandDigest(command, digest)) {
+            return StatusOr<ApplyResult>(Status::Unavailable);
+        }
+        ClientRecord record;
+        bool registered = false;
+        const auto status = ReadClientRecord(*db_, command.client_id(), record, registered);
+        if (status != Status::Ok) {
+            return StatusOr<ApplyResult>(status);
+        }
+
+        bool execute = false;
+        bool register_client = false;
+        if (registered) {
+            if (command.request_id() == record.last_request_id) {
+                if (digest == record.digest) {
+                    result = record.result;
+                } else {
+                    result = ApplyResult{Status::InvalidRequest, {}, 0};
+                }
+            } else if (command.request_id() < record.last_request_id) {
+                result = ApplyResult{Status::StaleRequest, {}, 0};
+            } else if (command.request_id() == record.last_request_id + 1) {
+                execute = true;
+            } else {
+                result = ApplyResult{Status::InvalidRequest, {}, 0};
+            }
+        } else if (command.request_id() != 1) {
+            result = ApplyResult{Status::InvalidRequest, {}, 0};
+        } else if (client_count_ >= max_clients_) {
+            result = ApplyResult{Status::Busy, {}, 0};
+        } else {
+            execute = true;
+            register_client = true;
+        }
+
+        if (execute) {
+            // step.2 业务变更、去重记录和进度在同一个 WriteBatch 中同步提交。
+            const auto execute_status =
+                ExecuteWrite(command, index, *db_, batch, result);
+            if (execute_status != Status::Ok) {
+                return StatusOr<ApplyResult>(execute_status);
+            }
+            record.last_request_id = command.request_id();
+            record.digest = digest;
+            record.result = result;
+            std::string encoded;
+            if (!EncodeClientRecord(record, encoded) ||
+                !batch.Put(DedupKey(command.client_id()), encoded).ok()) {
+                return StatusOr<ApplyResult>(Status::Unavailable);
+            }
+            if (register_client) {
+                next_client_count = client_count_ + 1;
+            }
+        }
+    }
+
+    // step.3 即使命令是重复、冲突或只读，也要推进 applied_index。
+    if (!batch.Put(MetaKey(), EncodeMeta(index, next_client_count)).ok()) {
+        return StatusOr<ApplyResult>(Status::Unavailable);
+    }
+
+    if (before_batch_write_) {
+        const auto injected = before_batch_write_();
+        if (injected != Status::Ok) {
+            return StatusOr<ApplyResult>(injected);
+        }
+    }
+
+    rocksdb::WriteOptions write_options;
+    write_options.sync = true;
+    const auto write_status = db_->Write(write_options, &batch);
+    if (!write_status.ok()) {
+        return StatusOr<ApplyResult>(Status::Unavailable);
+    }
+
+    applied_index_ = index;
+    client_count_ = next_client_count;
+    return StatusOr<ApplyResult>(std::move(result));
+}
+
+}  // namespace statekv

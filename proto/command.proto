@@ -1,0 +1,22 @@
+syntax = "proto3";
+package statekv.v4;
+
+// 写入 Raft 日志的业务命令。apply 只依赖这些字段与日志索引。
+message Command {
+  enum Op {
+    OP_UNSPECIFIED = 0;
+    OP_GET = 1;
+    OP_PUT = 2;
+    OP_DELETE = 3;
+    OP_CAS = 4;
+    OP_NOOP = 5;
+  }
+
+  uint32 format_version = 1;
+  Op op = 2;
+  bytes key = 3;
+  bytes value = 4;
+  string client_id = 5;
+  uint64 request_id = 6;
+  uint64 expected_revision = 7;
+}

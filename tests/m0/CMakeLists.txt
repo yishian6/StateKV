@@ -3,10 +3,11 @@ set(NURAFT_EXAMPLES "${PROJECT_SOURCE_DIR}/third_party/NuRaft-3.0.0/examples" CA
     "Example sources from the NuRaft release used to build the installed library")
 list(PREPEND CMAKE_PREFIX_PATH "${STATEKV_DEPS}")
 find_package(OpenSSL REQUIRED)
-find_package(NuRaft CONFIG REQUIRED)
-find_package(RocksDB 10.6.2 EXACT CONFIG REQUIRED)
+find_package(NuRaft CONFIG REQUIRED PATHS "${STATEKV_DEPS}" NO_DEFAULT_PATH)
+statekv_check_prefix("${NuRaft_DIR}")
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(BRPC REQUIRED brpc=1.18.0)
+statekv_check_prefix("${BRPC_LIBDIR}" "${BRPC_INCLUDEDIR}")
 message(STATUS "M0 Protobuf ${Protobuf_VERSION}, brpc ${BRPC_VERSION}, NuRaft examples ${NURAFT_EXAMPLES}")
 
 add_library(m0_protocol STATIC)

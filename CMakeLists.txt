@@ -3,73 +3,60 @@ project(StateKV LANGUAGES CXX)
 
 include(CTest)
 
-find_package(Protobuf REQUIRED)
-find_package(spdlog REQUIRED)
-add_subdirectory(proto)
-
-add_library(statekv_common src/common/crc32.cpp)
+add_library(statekv_common STATIC src/common/crc32.cpp)
 target_include_directories(statekv_common PUBLIC include)
+target_compile_features(statekv_common PUBLIC cxx_std_17)
 
-add_library(statekv_kv src/kv/kv_state_machine.cpp)
-target_link_libraries(statekv_kv PUBLIC statekv_common statekv_proto)
+set(STATEKV_DEPS "${PROJECT_SOURCE_DIR}/third_party/install" CACHE PATH "Local dependency prefix")
 
-add_library(statekv_raft STATIC src/raft/raft_log.cpp src/raft/raft_core.cpp)
-target_link_libraries(statekv_raft PUBLIC statekv_common statekv_proto)
+# 拒绝 CMake 缓存或系统搜索路径意外选中另一套 ABI。
+function(statekv_check_prefix)
+    foreach(path IN LISTS ARGN)
+        cmake_path(IS_PREFIX STATEKV_DEPS "${path}" NORMALIZE local_dependency)
+        if(NOT local_dependency)
+            message(FATAL_ERROR "Expected dependency under ${STATEKV_DEPS}, found ${path}. Check the prefix and clear stale CMake cache entries.")
+        endif()
+    endforeach()
+endfunction()
 
-add_library(statekv_storage STATIC
-    src/storage/io.cpp
-    src/storage/manifest.cpp
-    src/storage/snapshot_store.cpp
-    src/storage/snapshot_receiver.cpp
-    src/storage/wal_codec.cpp
-    src/storage/wal_storage.cpp)
-target_link_libraries(statekv_storage PUBLIC statekv_common statekv_proto)
-
-add_executable(statekv-wal-dump tools/wal_dump.cpp)
-target_link_libraries(statekv-wal-dump PRIVATE statekv_storage)
-
-find_package(Boost REQUIRED)
-find_package(Threads REQUIRED)
-add_library(statekv_net STATIC src/net/codec.cpp src/net/frame_reader.cpp src/net/rpc.cpp)
-target_link_libraries(statekv_net PUBLIC statekv_common statekv_proto Boost::boost Threads::Threads)
-
-add_library(statekv_server STATIC src/server/node.cpp src/server/kv_service.cpp)
-target_link_libraries(statekv_server PUBLIC statekv_net statekv_raft statekv_storage statekv_kv)
-
-add_library(statekv_config STATIC apps/config.cpp)
-protobuf_generate(TARGET statekv_config PROTOS apps/cluster.proto)
-target_include_directories(statekv_config PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(statekv_config PUBLIC statekv_common Boost::boost protobuf::libprotobuf)
-add_executable(statekv-server apps/server_main.cpp)
-target_link_libraries(statekv-server PRIVATE statekv_config statekv_server)
-add_executable(statekv-cli apps/cli_main.cpp)
-target_link_libraries(statekv-cli PRIVATE statekv_config statekv_net)
-
-if(BUILD_TESTING)
-    find_package(GTest REQUIRED)
-    find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
-    add_test(NAME statekv_process_cluster COMMAND ${Python3_EXECUTABLE}
-        ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/process_cluster.py
-        $<TARGET_FILE:statekv-server> $<TARGET_FILE:statekv-cli>)
-    set_tests_properties(statekv_process_cluster PROPERTIES TIMEOUT 80)
-    add_subdirectory(tests/unit)
-    add_subdirectory(tests/simulation)
-    add_subdirectory(tests/storage_fault)
-    add_executable(statekv_server_tests tests/integration/node_test.cpp)
-    target_link_libraries(statekv_server_tests PRIVATE GTest::gtest_main statekv_server)
-    add_test(NAME statekv_server_tests COMMAND statekv_server_tests)
-    set_tests_properties(statekv_server_tests PROPERTIES TIMEOUT 60)
-    add_executable(statekv_net_tests tests/unit/codec_test.cpp tests/integration/frame_reader_test.cpp
-        tests/integration/rpc_test.cpp)
-    target_link_libraries(statekv_net_tests PRIVATE GTest::gtest_main statekv_net)
-    add_test(NAME statekv_net_tests COMMAND statekv_net_tests)
-    set_tests_properties(statekv_net_tests PROPERTIES TIMEOUT 20)
+option(STATEKV_BUILD_V4 "Build the V4 state machine and tests (requires local dependencies)" ON)
+option(STATEKV_BUILD_M0 "Verify local NuRaft, brpc and RocksDB integration" OFF)
+if(STATEKV_BUILD_V4 OR STATEKV_BUILD_M0)
+    list(PREPEND CMAKE_PREFIX_PATH "${STATEKV_DEPS}")
+    find_package(Protobuf 3.6.1 EXACT REQUIRED MODULE)
+    statekv_check_prefix("${Protobuf_INCLUDE_DIR}" "${Protobuf_LIBRARY_RELEASE}"
+                         "${Protobuf_PROTOC_EXECUTABLE}")
+    # OpenSSL Crypto 使用系统库，不参与本地依赖前缀校验；最低 1.1.1。
+    find_package(OpenSSL 1.1.1 REQUIRED COMPONENTS Crypto)
+    find_package(RocksDB 10.6.2 EXACT CONFIG REQUIRED PATHS "${STATEKV_DEPS}" NO_DEFAULT_PATH)
+    statekv_check_prefix("${RocksDB_DIR}")
+    find_package(Threads REQUIRED)
 endif()
 
-option(STATEKV_BUILD_M0 "Verify local NuRaft, brpc and RocksDB integration" OFF)
+if(STATEKV_BUILD_V4)
+    add_subdirectory(proto)
+    add_library(statekv_kv STATIC src/kv/state_machine.cpp)
+    target_link_libraries(statekv_kv PUBLIC statekv_common statekv_proto RocksDB::rocksdb PRIVATE OpenSSL::Crypto)
+    add_library(statekv_service STATIC src/service/kv_service.cpp)
+    target_link_libraries(statekv_service PUBLIC statekv_kv Threads::Threads)
+    add_library(statekv_rpc STATIC src/rpc/brpc_service.cpp)
+    target_link_libraries(statekv_rpc PUBLIC statekv_service statekv_proto)
+    if(BUILD_TESTING)
+        find_package(GTest REQUIRED MODULE)
+        statekv_check_prefix("${GTEST_INCLUDE_DIR}" "${GTEST_LIBRARY}" "${GTEST_MAIN_LIBRARY}")
+        add_subdirectory(tests/unit)
+        # brpc 未做 TSan 插桩，服务对象生命周期与线程交接会产生无法与真实缺陷区分的报告；
+        # 自有线程模块（KVService/状态机）的 TSan 覆盖在 tests/unit，brpc 集成在 ASan 下验证。
+        if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
+            add_subdirectory(tests/integration)
+        endif()
+    endif()
+endif()
+
 if(STATEKV_BUILD_M0)
     if(NOT BUILD_TESTING)
         message(FATAL_ERROR "STATEKV_BUILD_M0 requires BUILD_TESTING")
     endif()
+    find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
     add_subdirectory(tests/m0)
 endif()
