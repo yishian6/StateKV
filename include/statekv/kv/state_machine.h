@@ -37,6 +37,7 @@ struct ApplyResult {
     Status status = Status::Ok;
     std::string value;
     std::uint64_t revision = 0;
+    std::uint32_t leader_hint = 0;
 };
 
 /**
@@ -80,6 +81,13 @@ public:
      *       只返回业务失败，不更新去重记录。达到 max_clients 时新 client 返回 Busy。
      */
     StatusOr<ApplyResult> apply(Index index, const std::string& command);
+
+    /**
+     * @brief 为没有业务载荷的已提交日志（如 Raft 配置项）推进应用进度。
+     * @param index 必须等于当前 applied_index + 1。
+     * @note 仅同步写入元数据，不修改业务数据、去重记录和 client 计数。
+     */
+    Status advanceAppliedIndex(Index index);
 
     /// 最近一次成功批次写入后的 applied_index。
     Index appliedIndex() const noexcept { return applied_index_; }

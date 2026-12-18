@@ -471,4 +471,31 @@ StatusOr<ApplyResult> KVStateMachine::apply(Index index, const std::string& byte
     return StatusOr<ApplyResult>(std::move(result));
 }
 
+Status KVStateMachine::advanceAppliedIndex(Index index) {
+    if (index == 0 || index != applied_index_ + 1) {
+        return Status::Corruption;
+    }
+
+    rocksdb::WriteBatch batch;
+    batch.SetMaxBytes(batch_byte_limit_);
+    if (!batch.Put(MetaKey(), EncodeMeta(index, client_count_)).ok()) {
+        return Status::Unavailable;
+    }
+
+    if (before_batch_write_) {
+        const auto injected = before_batch_write_();
+        if (injected != Status::Ok) {
+            return injected;
+        }
+    }
+
+    rocksdb::WriteOptions write_options;
+    write_options.sync = true;
+    if (!db_->Write(write_options, &batch).ok()) {
+        return Status::Unavailable;
+    }
+    applied_index_ = index;
+    return Status::Ok;
+}
+
 }  // namespace statekv

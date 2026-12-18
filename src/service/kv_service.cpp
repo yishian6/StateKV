@@ -124,8 +124,8 @@ KVService::KVService(KVStateMachine& state_machine, ServiceOptions options)
 
 KVService::~KVService() { stop(); }
 
-Status KVService::trySubmit(std::string command, Completion completion) {
-    return impl_->trySubmit(std::move(command), std::move(completion));
+SubmitOutcome KVService::trySubmit(std::string command, Completion completion) {
+    return SubmitOutcome{impl_->trySubmit(std::move(command), std::move(completion)), 0};
 }
 
 bool KVService::hasFatalError() const noexcept {

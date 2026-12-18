@@ -99,6 +99,7 @@ public:
         response_->set_status(ToProtoStatus(result.status));
         response_->set_value(result.value);
         response_->set_revision(result.revision);
+        response_->set_leader_hint(result.leader_hint);
         if (result.status == Status::Corruption) {
             response_->set_message("internal state error");
         }
@@ -119,7 +120,7 @@ private:
 
 }  // namespace
 
-BrpcKvService::BrpcKvService(statekv::KVService& service) : service_(service) {}
+BrpcKvService::BrpcKvService(statekv::CommandService& service) : service_(service) {}
 
 void BrpcKvService::Read(google::protobuf::RpcController*, const statekv::v4::KvRequest* request,
                          statekv::v4::KvResponse* response, google::protobuf::Closure* done) {
@@ -159,12 +160,12 @@ void BrpcKvService::handle(const statekv::v4::KvRequest& request,
 
     // step.2 若入队失败由本线程返回拒绝原因；成功后 done 的所有权交给 worker 完成路径。
     auto call = std::make_shared<CompletionCall>(&response, done);
-    const Status admission =
+    const SubmitOutcome admission =
         service_.trySubmit(std::move(bytes), [call](const ApplyResult& result) {
             call->Finish(result);
         });
-    if (admission != Status::Ok) {
-        call->FinishStatus(admission);
+    if (admission.status != Status::Ok) {
+        call->Finish(ApplyResult{admission.status, {}, 0, admission.leader_hint});
     }
 }
 

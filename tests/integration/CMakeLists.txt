@@ -1,7 +1,3 @@
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(BRPC REQUIRED brpc=1.18.0)
-statekv_check_prefix("${BRPC_LIBDIR}" "${BRPC_INCLUDEDIR}")
-
 add_executable(statekv_brpc_tests brpc_service_test.cpp)
 target_compile_features(statekv_brpc_tests PRIVATE cxx_std_17)
 target_include_directories(statekv_brpc_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)

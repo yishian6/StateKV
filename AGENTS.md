@@ -73,6 +73,9 @@ StateKV 是面向 Linux / **C++17** 的固定三节点强一致 KV 服务。V4 �
 - 日志条目编码必须使用锁定 NuRaft 版本的 `pack/apply_pack` 语义，禁止自造不兼容格式；解码前校验长度、数量、连续性与上限，禁止加法溢出或直接按未校验长度分配。
 - 旧原生实现（`src/net`、`src/server`、`src/storage`、`src/raft`、`src/kv`、旧协议与旧测试）已从 `dev_zjh` 移除，仅保留在 `native-raft` 分支；不得从该分支恢复旧协议、旧存储格式或旧数据目录。`include/statekv/common` 与 `src/common` 是保留的通用工具，可按需复用或替换。
 - 禁止将第三方依赖的示例源码（如 NuRaft `examples/`）编译进生产库；示例只允许出现在 M0/验证测试中，并在验收后隔离。
+- 集群成员由 `config/cluster.textproto` 描述：固定三个投票成员，节点编号、地址、客户端端口、Raft 端口、数据目录和 `bootstrap_node_id` 均可配置；运行期成员变更仍然冻结。只有引导节点在启动引导阶段逐个加入其余成员，禁止提供运行期加删节点入口。
+- M2 使用内存日志存储与内存状态管理，不支持进程重启恢复；服务端必须拒绝在非空 `state_db` 上启动。该限制在 M3 接入自研 WAL 后移除，不得把 M2 进程存活期间的测试结论当作崩溃恢复证明。
+- 一个节点只有在本地配置包含全部三个正常（非 new joiner）成员后才开放 brpc 业务端口；请求前必须检查本节点是否 Leader，非 Leader 返回 `NOT_LEADER` 和能确定的 `leader_hint`（选举/丢失领导期间允许为 0，由客户端重新路由）。
 
 ## 3. 代码、构建与提交规范
 
@@ -106,8 +109,8 @@ cmake --build --preset release --target statekv_m0 statekv_m0_raft -j2
 ctest --test-dir build/release -R 'statekv_m0' -V
 ```
 
-- 默认构建开启 V4（`STATEKV_BUILD_V4=ON`），需要本地 `third_party/install` 中的 Protobuf、RocksDB 10.6.2、brpc 1.18.0 和 GoogleTest；CI 当前用 `-DSTATEKV_BUILD_V4=OFF` 只做基础构建。
-- **brpc 集成测试不在 TSan 构建中编译**：brpc 未做 TSan 插桩，全局 worker/Timer 线程与 protobuf 对象的生命周期交接会产生与真实缺陷无法区分的报告，扩大抑制会覆盖自有代码。自有线程模块（KVService、状态机）的 TSan 覆盖在 `tests/unit`；brpc 入口在 ASan/UBSan 与 Release 下验证。新增自有线程逻辑必须补能进 TSan 的单元测试。
+- 默认构建开启 V4（`STATEKV_BUILD_V4=ON`），需要本地 `third_party/install` 中的 Protobuf、RocksDB 10.6.2、brpc 1.18.0、NuRaft 3.0.0 和 GoogleTest；CI 当前用 `-DSTATEKV_BUILD_V4=OFF` 只做基础构建。
+- **brpc 集成测试与三节点集群测试不在 TSan 构建中编译**：brpc 未做 TSan 插桩，全局 worker/Timer 线程与 protobuf 对象的生命周期交接会产生与真实缺陷无法区分的报告，扩大抑制会覆盖自有代码。自有线程模块（KVService、状态机）的 TSan 覆盖在 `tests/unit`；brpc 入口在 ASan/UBSan 与 Release 下验证。新增自有线程逻辑必须补能进 TSan 的单元测试。
 - 本机系统 `ctest` 3.16 不支持 `--preset`，会**静默报告 0 个测试**；必须使用仓库内 `.tools/bin/ctest`（`PYTHONPATH=.tools`）。CI/新环境应使用 CMake ≥ 3.20 的 `ctest`。
 - 构建预设默认 `jobs: 2`（本机内存限制）；CI 的 `--parallel` 与本地一致性问题在调整前不要忽略。
 - brpc TSan 抑制只允许限定到未插桩的 `libm0_brpc.so`，不得扩大到 StateKV 自己的服务、回调或生成代码；不得据此声称 brpc 内部无竞态。
@@ -118,8 +121,9 @@ ctest --test-dir build/release -R 'statekv_m0' -V
 按 `docs/StateKV-v4.0.md` §8 的 M0–M5 顺序推进，进入下一阶段前上一阶段验收必须通过并留下可复现命令与结果。
 
 - **M0 构建（已完成）**：四个依赖共同链接、启动、退出；记录 ACK/回调/刷盘契约。
-- **M1 状态机与 brpc 入口（已完成，单进程直接 apply）**：§6.3 序列、重启恢复、去重、容量、批写入失败均有单元测试；brpc 回环覆盖校验、重试、并发 CAS、响应丢失后重试和关停排空。端到端"丢响应后同一请求重试返回原结果"已在单进程验证，集群换主版本在 M2 补。尚未实现独立服务端进程入口、服务端超时与 Pending 表（M2 接入 NuRaft 异步提案时实现）。
-- M2 三节点、M3 磁盘（故障矩阵）、M4 交付（快照安装与整群重启）、M5 可选优化。
+- **M1 状态机与 brpc 入口（已完成，单进程直接 apply）**：§6.3 序列、重启恢复、去重、容量、批写入失败均有单元测试；brpc 回环覆盖校验、重试、并发 CAS、响应丢失后重试和关停排空。独立进程入口已在 M2 提供；服务端超时与 Pending 表由 M2 的 ProposalQueue 管理。
+- **M2 三节点（内存日志）**：配置驱动的三节点引导、NuRaft 提案与状态机应用、Leader 路由与 `leader_hint`、日志读、并发 CAS、杀主后的换主与重试去重已由三进程测试覆盖。已覆盖截断实际回包后换主重试、少数派拒绝读写及非空目录拒启。内存日志不支持重启恢复，WAL 持久化、快照与整群重启留到 M3/M4。
+- M3 磁盘（故障矩阵）、M4 交付（快照安装与整群重启）、M5 可选优化。
 
 未通过门槛不得开始下一阶段；不得用内存示例结果替代真实持久化/集群结论。
 

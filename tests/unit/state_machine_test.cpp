@@ -425,6 +425,29 @@ TEST(StateMachineTest, PartialBatchNeverReachesDatabase) {
     }
 }
 
+TEST(StateMachineTest, AdvanceAppliedIndexForConfigEntries) {
+    TempDir dir;
+    auto machine = Open(dir.path());
+
+    ASSERT_EQ(machine->advanceAppliedIndex(1), Status::Ok);
+    EXPECT_EQ(machine->appliedIndex(), 1U);
+    auto put = Apply(*machine, 2, MakeCommand(Command::OP_PUT, "k", "v", "c", 1));
+    ASSERT_EQ(put.status, Status::Ok);
+    EXPECT_EQ(put.revision, 2U);
+
+    EXPECT_EQ(machine->advanceAppliedIndex(4), Status::Corruption);
+    ASSERT_EQ(machine->advanceAppliedIndex(3), Status::Ok);
+    EXPECT_EQ(machine->appliedIndex(), 3U);
+
+    machine.reset();
+    machine = Open(dir.path());
+    EXPECT_EQ(machine->appliedIndex(), 3U);
+    auto get = Apply(*machine, 4, MakeCommand(Command::OP_GET, "k"));
+    ASSERT_EQ(get.status, Status::Ok);
+    EXPECT_EQ(get.value, "v");
+    EXPECT_EQ(get.revision, 2U);
+}
+
 TEST(StateMachineTest, RejectsLegacyCrcMetadata) {
     TempDir dir;
     rocksdb::Options options;

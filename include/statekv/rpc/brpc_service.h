@@ -6,7 +6,7 @@
 #pragma once
 
 #include "kv.pb.h"
-#include "statekv/service/kv_service.h"
+#include "statekv/service/command_service.h"
 
 namespace statekv {
 
@@ -18,7 +18,7 @@ namespace statekv {
  */
 class BrpcKvService final : public statekv::v4::KVService {
 public:
-    explicit BrpcKvService(statekv::KVService& service);
+    explicit BrpcKvService(statekv::CommandService& service);
 
     void Read(google::protobuf::RpcController* controller,
               const statekv::v4::KvRequest* request, statekv::v4::KvResponse* response,
@@ -31,7 +31,7 @@ private:
     void handle(const statekv::v4::KvRequest& request, statekv::v4::KvResponse& response,
                 google::protobuf::Closure* done, bool read);
 
-    statekv::KVService& service_;
+    statekv::CommandService& service_;
 };
 
 }  // namespace statekv

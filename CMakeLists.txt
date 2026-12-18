@@ -26,14 +26,20 @@ if(STATEKV_BUILD_V4 OR STATEKV_BUILD_M0)
     find_package(Protobuf 3.6.1 EXACT REQUIRED MODULE)
     statekv_check_prefix("${Protobuf_INCLUDE_DIR}" "${Protobuf_LIBRARY_RELEASE}"
                          "${Protobuf_PROTOC_EXECUTABLE}")
-    # OpenSSL Crypto 使用系统库，不参与本地依赖前缀校验；最低 1.1.1。
-    find_package(OpenSSL 1.1.1 REQUIRED COMPONENTS Crypto)
+    # OpenSSL 使用系统库，不参与本地依赖前缀校验；最低 1.1.1。
+    find_package(OpenSSL 1.1.1 REQUIRED)
     find_package(RocksDB 10.6.2 EXACT CONFIG REQUIRED PATHS "${STATEKV_DEPS}" NO_DEFAULT_PATH)
     statekv_check_prefix("${RocksDB_DIR}")
     find_package(Threads REQUIRED)
 endif()
 
 if(STATEKV_BUILD_V4)
+    find_package(NuRaft CONFIG REQUIRED PATHS "${STATEKV_DEPS}" NO_DEFAULT_PATH)
+    statekv_check_prefix("${NuRaft_DIR}")
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(BRPC REQUIRED brpc=1.18.0)
+    statekv_check_prefix("${BRPC_LIBDIR}" "${BRPC_INCLUDEDIR}")
+
     add_subdirectory(proto)
     add_library(statekv_kv STATIC src/kv/state_machine.cpp)
     target_link_libraries(statekv_kv PUBLIC statekv_common statekv_proto RocksDB::rocksdb PRIVATE OpenSSL::Crypto)
@@ -41,6 +47,23 @@ if(STATEKV_BUILD_V4)
     target_link_libraries(statekv_service PUBLIC statekv_kv Threads::Threads)
     add_library(statekv_rpc STATIC src/rpc/brpc_service.cpp)
     target_link_libraries(statekv_rpc PUBLIC statekv_service statekv_proto)
+    add_library(statekv_config STATIC src/config/cluster_config.cpp)
+    target_link_libraries(statekv_config PUBLIC statekv_common statekv_proto)
+    add_library(statekv_raft STATIC src/raft/proposal_queue.cpp src/raft/memory_log_store.cpp src/raft/raft_node.cpp)
+    target_link_libraries(statekv_raft PUBLIC statekv_service statekv_proto PRIVATE NuRaft::static_lib)
+
+    add_executable(statekv-server apps/server_main.cpp)
+    target_include_directories(statekv-server SYSTEM PRIVATE ${BRPC_INCLUDE_DIRS})
+    target_link_directories(statekv-server PRIVATE ${BRPC_STATIC_LIBRARY_DIRS})
+    target_link_libraries(statekv-server PRIVATE
+        statekv_rpc statekv_raft statekv_config statekv_service statekv_kv statekv_proto
+        ${BRPC_STATIC_LIBRARIES} Threads::Threads)
+    add_executable(statekv-cli apps/cli_main.cpp)
+    target_include_directories(statekv-cli SYSTEM PRIVATE ${BRPC_INCLUDE_DIRS})
+    target_link_directories(statekv-cli PRIVATE ${BRPC_STATIC_LIBRARY_DIRS})
+    target_link_libraries(statekv-cli PRIVATE
+        statekv_config statekv_proto ${BRPC_STATIC_LIBRARIES} Threads::Threads)
+
     if(BUILD_TESTING)
         find_package(GTest REQUIRED MODULE)
         statekv_check_prefix("${GTEST_INCLUDE_DIR}" "${GTEST_LIBRARY}" "${GTEST_MAIN_LIBRARY}")
@@ -49,6 +72,7 @@ if(STATEKV_BUILD_V4)
         # 自有线程模块（KVService/状态机）的 TSan 覆盖在 tests/unit，brpc 集成在 ASan 下验证。
         if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
             add_subdirectory(tests/integration)
+            add_subdirectory(tests/cluster)
         endif()
     endif()
 endif()

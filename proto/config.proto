@@ -1,0 +1,16 @@
+syntax = "proto3";
+package statekv.v4;
+
+message ClusterNode {
+  uint32 id = 1;
+  string host = 2;
+  uint32 client_port = 3;
+  uint32 raft_port = 4;
+  string data_dir = 5;
+}
+
+message ClusterConfig {
+  string cluster_id = 1;
+  uint32 bootstrap_node_id = 2;
+  repeated ClusterNode nodes = 3;
+}

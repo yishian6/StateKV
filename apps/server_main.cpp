@@ -1,0 +1,149 @@
+/**
+ * @file server_main.cpp
+ * @brief M2 单进程节点入口：加载集群配置、启动 NuRaft 与 brpc、按关闭顺序退出。
+ */
+
+#include <chrono>
+#include <csignal>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <thread>
+#include <charconv>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <brpc/server.h>
+
+#include "statekv/config/cluster_config.h"
+#include "statekv/kv/state_machine.h"
+#include "statekv/raft/raft_node.h"
+#include "statekv/rpc/brpc_service.h"
+
+namespace {
+
+volatile std::sig_atomic_t stop_requested = 0;
+
+void handleSignal(int) { stop_requested = 1; }
+
+void printUsage(const char* program) {
+    std::cerr << "usage: " << program << " --config FILE --node ID\n";
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::string config_path;
+    std::uint32_t node_id = 0;
+    for (int index = 1; index < argc; ++index) {
+        const std::string argument = argv[index];
+        if (argument == "--config" && index + 1 < argc) {
+            config_path = argv[++index];
+        } else if (argument == "--node" && index + 1 < argc) {
+            const std::string_view token(argv[++index]);
+            const auto end = token.data() + token.size();
+            const auto parsed = std::from_chars(token.data(), end, node_id);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) {
+                printUsage(argv[0]);
+                return 2;
+            }
+        } else {
+            printUsage(argv[0]);
+            return 2;
+        }
+    }
+    if (config_path.empty() || node_id == 0) {
+        printUsage(argv[0]);
+        return 2;
+    }
+
+    auto loaded = statekv::loadClusterConfig(config_path);
+    if (loaded.status() != statekv::Status::Ok) {
+        std::cerr << "failed to load cluster config\n";
+        return 1;
+    }
+    const auto config = std::move(loaded).value();
+    const auto* node = config.findNode(node_id);
+    if (node == nullptr) {
+        std::cerr << "node id is not present in cluster config\n";
+        return 1;
+    }
+
+    std::error_code error;
+    const auto state_db_path = std::filesystem::path(node->data_dir) / "state_db";
+    std::filesystem::create_directories(state_db_path, error);
+    if (error) {
+        std::cerr << "cannot create node data directory\n";
+        return 1;
+    }
+
+    // 内存日志没有重放来源，打开 RocksDB 前拒绝复用旧目录。
+    if (!std::filesystem::is_empty(state_db_path, error) || error) {
+        std::cerr << "M2 requires an empty state_db directory\n";
+        return 1;
+    }
+    statekv::KVStateMachine::Options state_options;
+    state_options.db_path = state_db_path.string();
+    auto opened = statekv::KVStateMachine::open(std::move(state_options));
+    if (opened.status() != statekv::Status::Ok) {
+        std::cerr << "failed to open state_db\n";
+        return 1;
+    }
+    auto machine = std::move(opened).value();
+    if (machine->appliedIndex() != 0) {
+        std::cerr << "M2 uses in-memory Raft log and cannot resume a non-empty state_db; "
+                     "use a fresh data directory\n";
+        return 1;
+    }
+
+    statekv::RaftNodeOptions raft_options;
+    raft_options.node_id = node_id;
+    raft_options.bootstrap_node_id = config.bootstrap_node_id;
+    for (const auto& member : config.nodes) {
+        raft_options.members.push_back(
+            statekv::RaftMember{member.id, member.host, member.raft_port});
+    }
+
+    auto started = statekv::RaftNode::start(std::move(raft_options), *machine);
+    if (started.status() != statekv::Status::Ok) {
+        std::cerr << "failed to start NuRaft node\n";
+        return 1;
+    }
+    auto raft_node = std::move(started).value();
+    const auto established = raft_node->establish(std::chrono::seconds(30));
+    if (established != statekv::Status::Ok) {
+        std::cerr << "cluster did not become ready\n";
+        return 1;
+    }
+
+    statekv::BrpcKvService service(*raft_node);
+    brpc::Server server;
+    brpc::ServerOptions server_options;
+    server_options.has_builtin_services = false;
+    if (server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE) != 0) {
+        std::cerr << "failed to add brpc service\n";
+        return 1;
+    }
+    const std::string listen_address = node->host + ":" + std::to_string(node->client_port);
+    if (server.Start(listen_address.c_str(), &server_options) != 0) {
+        std::cerr << "failed to start brpc server\n";
+        return 1;
+    }
+
+    std::signal(SIGINT, handleSignal);
+    std::signal(SIGTERM, handleSignal);
+    std::cout << "statekv-server node=" << node_id << " ready on " << listen_address << std::endl;
+
+    while (!stop_requested && !raft_node->hasFatalError()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    const bool failed = raft_node->hasFatalError();
+
+    const int stopped = server.Stop(0);
+    raft_node->stop();
+    const int joined = server.Join();
+    raft_node.reset();
+    machine.reset();
+    return (failed || stopped != 0 || joined != 0) ? 1 : 0;
+}
