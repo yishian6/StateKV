@@ -407,6 +407,9 @@ struct RaftNode::Impl {
             [fail_stop](int) { fail_stop(); });
         if (!state_manager->open(options)) return Status::Corruption;
         SegmentedWal::Options storage;
+#ifdef STATEKV_TEST_SMALL_SEGMENTS
+        storage.segment_size = 1024;
+#endif
         storage.directory = options.data_dir + "/raft_wal";
         storage.cluster_id = options.cluster_id;
         storage.node_id = options.node_id;

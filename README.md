@@ -9,7 +9,7 @@ StateKV 是一个面向 Linux 的 C++17 分布式键值存储项目，目标是�
 - **M0 依赖集成验证已完成**：NuRaft、brpc、RocksDB 和 Protobuf 能在同一构建中链接、启动、退出，并记录了异步提交、回调线程、刷盘钩子和快照的接口契约。
 - **M1 状态机与 brpc 入口已完成（单进程直接 apply）**：命令编码、CAS 语义、写去重、client 容量、同批持久化，以及 Read/Mutate 校验、有界队列、唯一完成权、响应丢失重试、并发 CAS 和关停排空均已实现。单元测试位于 `tests/unit/`，brpc 集成测试位于 `tests/integration/`。设计细节见本地 `docs/StateKV-v4.0.md`。
 - **M2 三节点（内存日志）**：集群成员由配置文件描述，固定三个投票节点；引导节点启动后逐个加入其余节点，三成员就绪后才开放 brpc 业务端口。已接通 NuRaft 提案、状态机应用、Leader 路由、日志读、并发 CAS 与杀主后的重试去重。三进程集群测试位于 `tests/cluster/`。M2 使用内存日志/状态管理，进程重启恢复留待 M3 的 WAL。
-- **M3 磁盘（进行中）**：自研分段 WAL 核心已独立完成，包含 MANIFEST、段文件、CRC32C、滚动、冲突/压缩新代发布、尾部截断恢复与损坏拒启；`tests/storage/segmented_wal_test.cpp` 已覆盖。WAL v2 使用 36 字节记录头，恢复时先校验头部 CRC32C 和索引，拒绝打开 v1 格式。NuRaft 已接入 `DiskLogStore`，整批替换使用一次清单发布。独立 RocksDB `raft_meta` 同步保存节点身份、任期投票和配置。
+- **M3 磁盘（已通过验收）**：自研分段 WAL 核心已独立完成，包含 MANIFEST、段文件、CRC32C、滚动、冲突/压缩新代发布、尾部截断恢复与损坏拒启；`tests/storage/segmented_wal_test.cpp` 已覆盖。WAL v2 使用 36 字节记录头，恢复时先校验头部 CRC32C 和索引，拒绝打开 v1 格式。NuRaft 已接入 `DiskLogStore`，整批替换使用一次清单发布。独立 RocksDB `raft_meta` 同步保存节点身份、任期投票和配置。
 
 ## M1 运行约定
 
@@ -80,6 +80,18 @@ ctest --preset debug-asan --output-on-failure
 
 将预设替换为 `debug-tsan` 或 `release` 可切换线程检测或发布配置，构建产物位于 `build/<预设名>/`。本机系统 `ctest` 3.16 不支持 `--preset` 且会静默报告 0 个测试，需要使用 CMake 3.20+ 自带的 `ctest`；本仓库的 `.tools/bin/ctest` 需配合 `PYTHONPATH=.tools`。
 
+### M3 节点恢复验证
+
+构建 release 预设后，可单独运行以下检查。
+
+```bash
+ctest --preset release -R 'statekv_(wal|three_node_cluster|state_binding|recovery_)' --output-on-failure
+```
+
+[三进程恢复测试](tests/cluster/recovery_test.py) 使用独立的 `statekv-recovery-node`，段大小为 1 KiB。测试分别中断两个跟随者，在离线期间写入多段数据，验证短尾截断、追赶和换主去重。另一个场景制造跨段的未提交后缀，验证换主覆盖和再次重启后的读取结果。
+
+Release 在测试节点中包装系统调用，模拟 WAL 写入、日志与清单同步、两套 RocksDB 日志同步失败和刷盘后退出。失败现场路径会打印在测试输出中。生产服务保持 64 MiB 段大小，不链接注入代码。ASan/UBSan 覆盖两个恢复场景，TSan 不运行 brpc 集群。模拟断电仅覆盖 WAL，快照与整群重启留到 M4。
+
 ## 目录结构
 
 | 位置 | 职责 |
@@ -96,7 +108,7 @@ ctest --preset debug-asan --output-on-failure
 | [config/cluster.textproto](config/cluster.textproto) | 本机三节点配置示例 |
 | [tests/unit/](tests/unit/) | 状态机、请求生命周期、磁盘日志适配与配置单元测试 |
 | [tests/integration/](tests/integration/) | brpc 回环、并发 CAS、响应丢失与关停集成测试 |
-| [tests/cluster/](tests/cluster/) | 三进程集群、Leader 路由、并发 CAS 与杀主测试 |
+| [tests/cluster/](tests/cluster/) | 三进程集群、Leader 路由、并发 CAS、杀主与持久化恢复测试 |
 | [tests/storage/](tests/storage/) | 分段 WAL、滚动与崩溃恢复边界测试 |
 | [tests/m0/](tests/m0/) | M0 依赖集成验收 |
 | `docs/` | 本地设计、验收与排错记录，当前不入库 |

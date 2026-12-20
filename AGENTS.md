@@ -123,7 +123,7 @@ ctest --test-dir build/release -R 'statekv_m0' -V
 - **M0 构建（已完成）**：四个依赖共同链接、启动、退出；记录 ACK/回调/刷盘契约。
 - **M1 状态机与 brpc 入口（已完成，单进程直接 apply）**：§6.3 序列、重启恢复、去重、容量、批写入失败均有单元测试；brpc 回环覆盖校验、重试、并发 CAS、响应丢失后重试和关停排空。独立进程入口已在 M2 提供；服务端超时与 Pending 表由 M2 的 ProposalQueue 管理。
 - **M2 三节点（内存日志）**：配置驱动的三节点引导、NuRaft 提案与状态机应用、Leader 路由与 `leader_hint`、日志读、并发 CAS、杀主后的换主与重试去重已由三进程测试覆盖。已覆盖截断实际回包后换主重试、少数派拒绝读写及非空目录拒启。内存日志不支持重启恢复，WAL 持久化、快照与整群重启留到 M3/M4。
-- **M3 磁盘（进行中）**：`src/wal` 的分段 WAL 核心（MANIFEST、段/记录 CRC32C、滚动、`writeAt`/`compact` 新代发布、尾部截断与损坏拒启）已独立实现并通过 `tests/storage`；已接入 `DiskLogStore` 和持久 `raft_meta`，重启必须校验 `state_db` 身份及已应用前缀。
+- **M3 磁盘（已通过验收）**：`src/wal` 的分段 WAL 核心（MANIFEST、段/记录 CRC32C、滚动、`writeAt`/`compact` 新代发布、尾部截断与损坏拒启）已独立实现并通过 `tests/storage`；已接入 `DiskLogStore` 和持久 `raft_meta`，重启必须校验 `state_db` 身份及已应用前缀。 三节点小段滚动、短尾恢复、跨段冲突、跟随者追赶与节点故障注入见 `tests/cluster/recovery_test.py`。
 - M4 交付（快照安装与整群重启）、M5 可选优化。
 
 未通过门槛不得开始下一阶段；不得用内存示例结果替代真实持久化/集群结论。

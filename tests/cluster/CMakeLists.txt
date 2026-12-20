@@ -9,3 +9,31 @@ add_test(NAME statekv_state_binding
     COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/state_binding_test.py
             $<TARGET_FILE:statekv-server> $<TARGET_FILE:statekv-cli>)
 set_tests_properties(statekv_state_binding PROPERTIES TIMEOUT 180)
+
+# 单独链接小段节点，生产服务不包含注入入口。
+add_executable(statekv-recovery-node
+    ${PROJECT_SOURCE_DIR}/apps/server_main.cpp
+    ${PROJECT_SOURCE_DIR}/src/raft/raft_node.cpp)
+target_compile_definitions(statekv-recovery-node PRIVATE STATEKV_TEST_SMALL_SEGMENTS)
+target_include_directories(statekv-recovery-node SYSTEM PRIVATE ${BRPC_INCLUDE_DIRS})
+target_link_directories(statekv-recovery-node PRIVATE ${BRPC_STATIC_LIBRARY_DIRS})
+target_link_libraries(statekv-recovery-node PRIVATE
+    statekv_rpc statekv_raft statekv_config statekv_service statekv_kv statekv_proto
+    statekv_wal RocksDB::rocksdb NuRaft::static_lib ${BRPC_STATIC_LIBRARIES} Threads::Threads)
+
+function(recovery_test scenario)
+    add_test(NAME statekv_recovery_${scenario}
+        COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/recovery_test.py
+        $<TARGET_FILE:statekv-recovery-node> $<TARGET_FILE:statekv-cli> ${scenario})
+    set_tests_properties(statekv_recovery_${scenario} PROPERTIES TIMEOUT 100)
+endfunction()
+recovery_test(followers)
+recovery_test(conflict)
+if(CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo)$")
+    target_sources(statekv-recovery-node PRIVATE node_fault.cpp)
+    target_link_options(statekv-recovery-node PRIVATE
+        -Wl,--wrap=pwrite,--wrap=fsync,--wrap=fdatasync)
+    foreach(scenario enospc eio sync manifest crash meta state)
+        recovery_test(${scenario})
+    endforeach()
+endif()
