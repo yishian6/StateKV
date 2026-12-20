@@ -5,21 +5,13 @@
 
 #pragma once
 
-#include <cstddef>
-#include <functional>
 #include <memory>
 #include <string>
 
-#include "statekv/common/status.h"
 #include "statekv/kv/state_machine.h"
+#include "statekv/service/command_service.h"
 
 namespace statekv {
-
-/// 队列预算；达到任一上限后 trySubmit 立即失败，由调用方返回 BUSY。
-struct ServiceOptions {
-    std::size_t max_pending = 1024;
-    std::size_t max_pending_bytes = 16U * 1024U * 1024U;
-};
 
 /**
  * @brief 单进程直接应用模式的请求执行器。
@@ -27,10 +19,8 @@ struct ServiceOptions {
  * 提交线程只做 TrySubmit；worker 是运行期间唯一访问 KVStateMachine 的线程。
  * worker 在 apply 后或故障终止时恰好完成一次回调。回调不得在 worker 内调用 stop。
  */
-class KVService {
+class KVService final : public CommandService {
 public:
-    using Completion = std::function<void(const ApplyResult&)>;
-
     KVService(KVStateMachine& state_machine, ServiceOptions options);
     ~KVService();
     KVService(const KVService&) = delete;
@@ -42,10 +32,10 @@ public:
      *         拒绝时不会调用 completion，响应由提交方负责。
      * @note 可从多个网络线程并发调用；本方法不等待 worker。
      */
-    [[nodiscard]] Status trySubmit(std::string command, Completion completion);
+    [[nodiscard]] SubmitOutcome trySubmit(std::string command, Completion completion) override;
 
     /// 是否因内部 apply 失败进入不可恢复状态；正常 stop 不算失败。
-    bool hasFatalError() const noexcept;
+    bool hasFatalError() const noexcept override;
 
     /**
      * @brief 停止接收新命令，排空已入队命令并等待 worker 退出。

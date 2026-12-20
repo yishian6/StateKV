@@ -1,0 +1,72 @@
+/**
+ * @file raft_node.h
+ * @brief 定义 M3 三节点用的 NuRaft 适配节点。
+ */
+
+#pragma once
+
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "statekv/common/status.h"
+#include "statekv/service/command_service.h"
+
+namespace statekv {
+
+class KVStateMachine;
+
+struct RaftMember {
+    std::uint32_t id = 0;
+    std::string host;
+    std::uint32_t raft_port = 0;
+};
+
+struct RaftNodeOptions {
+    std::string data_dir;
+    std::string cluster_id;
+    bool fresh = false;
+    std::uint32_t node_id = 0;
+    std::uint32_t bootstrap_node_id = 0;
+    std::vector<RaftMember> members;
+    ServiceOptions service_options;
+    std::chrono::milliseconds request_timeout{1500};
+};
+
+/**
+ * @brief 把业务命令提交给 NuRaft，并在提交回调中应用状态机。
+ *
+ * 重启时从分段 WAL 和 raft_meta 加载日志、配置与任期投票。
+ * bootstrap 节点负责选举后逐个加入其余成员；所有节点在配置包含全部正常成员后才对外开放业务。
+ * 提交队列有界；worker 线程负责 append_entries，NuRaft 提交线程独占访问 KVStateMachine。
+ */
+class RaftNode final : public CommandService {
+public:
+    static StatusOr<std::unique_ptr<RaftNode>> start(RaftNodeOptions options,
+                                                     KVStateMachine& machine);
+    ~RaftNode() override;
+    RaftNode(const RaftNode&) = delete;
+    RaftNode& operator=(const RaftNode&) = delete;
+
+    [[nodiscard]] SubmitOutcome trySubmit(std::string command,
+                                          Completion completion) override;
+    bool hasFatalError() const noexcept override;
+
+    /**
+     * @brief 等待集群具备全部配置成员；bootstrap 节点在此逐个加入其他节点。
+     * @return 成功返回 Ok；超时返回 Timeout；内部故障返回 Unavailable。
+     */
+    Status establish(std::chrono::milliseconds timeout);
+
+    /// 停止提交、完成等待请求、停止 NuRaft 并释放其线程。幂等。
+    void stop();
+
+private:
+    struct Impl;
+    explicit RaftNode(std::unique_ptr<Impl> impl);
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace statekv

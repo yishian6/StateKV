@@ -27,6 +27,7 @@ using statekv::KVService;
 using statekv::KVStateMachine;
 using statekv::ServiceOptions;
 using statekv::Status;
+using statekv::SubmitOutcome;
 using statekv::test::BlockingGate;
 using statekv::test::TempDir;
 using statekv::v4::Command;
@@ -77,7 +78,7 @@ TEST(KvServiceTest, StopDrainsQueueAndCompletesEveryRequestOnce) {
             [&results, &calls, index](const ApplyResult& result) {
                 results[index] = result;
                 calls.fetch_add(1, std::memory_order_relaxed);
-            }), Status::Ok);
+            }).status, Status::Ok);
     }
 
     service.stop();
@@ -91,7 +92,8 @@ TEST(KvServiceTest, StopDrainsQueueAndCompletesEveryRequestOnce) {
     }
     EXPECT_EQ(machine->appliedIndex(), 3U);
 
-    EXPECT_EQ(service.trySubmit(Encode(MakeCommand(Command::OP_GET, "k0")), {}), Status::Unavailable);
+    EXPECT_EQ(service.trySubmit(Encode(MakeCommand(Command::OP_GET, "k0")), {}).status,
+              Status::Unavailable);
 }
 
 TEST(KvServiceTest, RejectsWhenQueueIsFullAndRecoversAfterStop) {
@@ -103,18 +105,18 @@ TEST(KvServiceTest, RejectsWhenQueueIsFullAndRecoversAfterStop) {
     std::vector<ApplyResult> results(2);
     ASSERT_EQ(service.trySubmit(
         Encode(MakeCommand(Command::OP_PUT, "k1", "v1", "c1", 1)),
-        [&results](const ApplyResult& result) { results[0] = result; }), Status::Ok);
+        [&results](const ApplyResult& result) { results[0] = result; }).status, Status::Ok);
     gate->waitEntered();
 
     ASSERT_EQ(service.trySubmit(
         Encode(MakeCommand(Command::OP_PUT, "k2", "v2", "c2", 1)),
-        [&results](const ApplyResult& result) { results[1] = result; }), Status::Ok);
+        [&results](const ApplyResult& result) { results[1] = result; }).status, Status::Ok);
 
     std::atomic<int> rejected_calls{0};
-    const Status accepted = service.trySubmit(
+    const SubmitOutcome accepted = service.trySubmit(
         Encode(MakeCommand(Command::OP_PUT, "k3", "v3", "c3", 1)),
         [&rejected_calls](const ApplyResult&) { rejected_calls.fetch_add(1); });
-    EXPECT_EQ(accepted, Status::Busy);
+    EXPECT_EQ(accepted.status, Status::Busy);
 
     gate->open();
     service.stop();
@@ -136,7 +138,7 @@ TEST(KvServiceTest, InternalApplyErrorIsReturnedToCompletion) {
     ASSERT_EQ(service.trySubmit("not-a-command",
                                   [&results](const ApplyResult& result) {
                                       results[0] = result;
-                                  }), Status::Ok);
+                                  }).status, Status::Ok);
     service.stop();
 
     EXPECT_EQ(results[0].status, Status::Corruption);
@@ -158,12 +160,12 @@ TEST(KvServiceTest, FailedApplyStopsQueueBeforeCompletingCaller) {
     const auto command = Encode(MakeCommand(Command::OP_PUT, "k", "v", "c", 1));
     ASSERT_EQ(service.trySubmit(command, [&](const ApplyResult& result) {
         results.push_back(result.status);
-        EXPECT_EQ(service.trySubmit(command, {}), Status::Unavailable);
-    }), Status::Ok);
+        EXPECT_EQ(service.trySubmit(command, {}).status, Status::Unavailable);
+    }).status, Status::Ok);
     gate.waitEntered();
     EXPECT_EQ(service.trySubmit(command, [&](const ApplyResult& result) {
         results.push_back(result.status);
-    }), Status::Ok);
+    }).status, Status::Ok);
     gate.open();
     service.stop();
     EXPECT_TRUE(service.hasFatalError());

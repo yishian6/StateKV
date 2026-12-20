@@ -20,3 +20,25 @@ message Command {
   uint64 request_id = 6;
   uint64 expected_revision = 7;
 }
+
+// apply 返回给提案方的结果，仅用于进程间传递，不写入 Raft 日志。
+message ApplyReply {
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    OK = 1;
+    NOT_FOUND = 2;
+    CONFLICT = 3;
+    NOT_LEADER = 4;
+    TIMEOUT = 5;
+    BUSY = 6;
+    INVALID_REQUEST = 7;
+    UNAVAILABLE = 8;
+    STALE_REQUEST = 9;
+    CORRUPTION = 10;
+  }
+  uint32 format_version = 1;
+  Status status = 2;
+  bytes value = 3;
+  uint64 revision = 4;
+  uint32 leader_hint = 5;
+}

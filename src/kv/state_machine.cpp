@@ -6,6 +6,7 @@
 #include "statekv/kv/state_machine.h"
 
 #include <array>
+#include <cstring>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -25,8 +26,8 @@
 namespace statekv {
 namespace {
 
-// 版本 2 使用完整 SHA-256；不能从旧 CRC32 恢复原命令。
-constexpr std::uint8_t kRecordVersion = 2;
+// 版本 3 将节点身份和已应用日志前缀摘要与业务结果原子持久化。
+constexpr std::uint8_t kRecordVersion = 3;
 constexpr std::size_t kDigestBytes = 32;
 using Digest = std::array<unsigned char, kDigestBytes>;
 constexpr char kMetaPrefix = '\x00';
@@ -103,21 +104,26 @@ struct ClientRecord {
     ApplyResult result;
 };
 
-std::string EncodeMeta(Index applied_index, std::uint64_t client_count) {
+std::string EncodeMeta(Index applied_index, std::uint64_t client_count,
+                       const Digest& prefix, const std::string& identity) {
     std::string out;
     out.push_back(static_cast<char>(kRecordVersion));
     AppendUint64(out, applied_index);
     AppendUint64(out, client_count);
+    out.append(reinterpret_cast<const char*>(prefix.data()), prefix.size());
+    out.append(identity);
     return out;
 }
 
-bool DecodeMeta(std::string_view bytes, Index& applied_index, std::uint64_t& client_count) {
-    if (bytes.size() != 17 || static_cast<unsigned char>(bytes[0]) != kRecordVersion) {
-        return false;
-    }
+bool DecodeMeta(std::string_view bytes, Index& applied_index, std::uint64_t& client_count,
+                Digest& prefix, const std::string& identity) {
+    if (bytes.size() != 17 + prefix.size() + identity.size() ||
+        static_cast<unsigned char>(bytes[0]) != kRecordVersion) return false;
     std::size_t offset = 1;
-    return ReadUint64(bytes, offset, applied_index) &&
-           ReadUint64(bytes, offset, client_count) && offset == bytes.size();
+    if (!ReadUint64(bytes, offset, applied_index) ||
+        !ReadUint64(bytes, offset, client_count)) return false;
+    std::memcpy(prefix.data(), bytes.data() + offset, prefix.size());
+    return applied_index != 0 && bytes.substr(offset + prefix.size()) == identity;
 }
 
 std::string EncodeValue(const ValueEntry& entry) {
@@ -293,13 +299,26 @@ KVStateMachine::KVStateMachine(std::unique_ptr<rocksdb::DB> db, Options options)
 
 KVStateMachine::~KVStateMachine() = default;
 
+bool KVStateMachine::extendPrefix(Prefix& prefix, Index index, Term term,
+                                  bool configuration, std::string_view payload) {
+    std::string encoded(reinterpret_cast<const char*>(prefix.data()), prefix.size());
+    AppendUint64(encoded, index);
+    AppendUint64(encoded, term);
+    encoded.push_back(configuration ? 1 : 0);
+    if (!AppendBytes(encoded, payload)) return false;
+    unsigned int size = 0;
+    return EVP_Digest(encoded.data(), encoded.size(), prefix.data(), &size,
+                      EVP_sha256(), nullptr) == 1 && size == prefix.size();
+}
+
 StatusOr<std::unique_ptr<KVStateMachine>> KVStateMachine::open(Options options) {
-    if (options.db_path.empty()) {
+    if (options.db_path.empty() || options.cluster_id.empty() != (options.node_id == 0)) {
         return StatusOr<std::unique_ptr<KVStateMachine>>(Status::InvalidRequest);
     }
 
     rocksdb::Options db_options;
-    db_options.create_if_missing = true;
+    db_options.create_if_missing = !options.require_existing;
+    db_options.error_if_exists = !options.cluster_id.empty() && !options.require_existing;
     std::unique_ptr<rocksdb::DB> db;
     const auto open_status = rocksdb::DB::Open(db_options, options.db_path, &db);
     if (!open_status.ok()) {
@@ -308,13 +327,20 @@ StatusOr<std::unique_ptr<KVStateMachine>> KVStateMachine::open(Options options) 
 
     Index applied_index = 0;
     std::uint64_t client_count = 0;
+    Digest prefix{};
+    std::string identity;
+    AppendUint32(identity, options.node_id);
+    identity.append(options.cluster_id);
     std::string meta_bytes;
     const auto meta_status = db->Get(rocksdb::ReadOptions(), MetaKey(), &meta_bytes);
     if (meta_status.ok()) {
-        if (!DecodeMeta(meta_bytes, applied_index, client_count)) {
+        if (!DecodeMeta(meta_bytes, applied_index, client_count, prefix, identity)) {
             return StatusOr<std::unique_ptr<KVStateMachine>>(Status::Corruption);
         }
     } else if (meta_status.IsNotFound()) {
+        if (options.require_existing) {
+            return StatusOr<std::unique_ptr<KVStateMachine>>(Status::Corruption);
+        }
         // 空库才允许首次初始化；存在任何业务/去重数据但缺少元数据，不能静默重建。
         std::unique_ptr<rocksdb::Iterator> iterator(db->NewIterator(rocksdb::ReadOptions()));
         iterator->SeekToFirst();
@@ -330,12 +356,14 @@ StatusOr<std::unique_ptr<KVStateMachine>> KVStateMachine::open(Options options) 
 
     auto machine =
         std::unique_ptr<KVStateMachine>(new KVStateMachine(std::move(db), std::move(options)));
+    machine->identity_ = std::move(identity);
+    machine->prefix_ = prefix;
     machine->applied_index_ = applied_index;
     machine->client_count_ = client_count;
     return StatusOr<std::unique_ptr<KVStateMachine>>(std::move(machine));
 }
 
-StatusOr<ApplyResult> KVStateMachine::apply(Index index, const std::string& bytes) {
+StatusOr<ApplyResult> KVStateMachine::apply(Index index, const std::string& bytes, Term term) {
     if (index == 0 || index != applied_index_ + 1) {
         return StatusOr<ApplyResult>(Status::Corruption);
     }
@@ -448,7 +476,9 @@ StatusOr<ApplyResult> KVStateMachine::apply(Index index, const std::string& byte
     }
 
     // step.3 即使命令是重复、冲突或只读，也要推进 applied_index。
-    if (!batch.Put(MetaKey(), EncodeMeta(index, next_client_count)).ok()) {
+    auto next_prefix = prefix_;
+    if (!extendPrefix(next_prefix, index, term, false, bytes) ||
+        !batch.Put(MetaKey(), EncodeMeta(index, next_client_count, next_prefix, identity_)).ok()) {
         return StatusOr<ApplyResult>(Status::Unavailable);
     }
 
@@ -466,9 +496,40 @@ StatusOr<ApplyResult> KVStateMachine::apply(Index index, const std::string& byte
         return StatusOr<ApplyResult>(Status::Unavailable);
     }
 
+    prefix_ = next_prefix;
     applied_index_ = index;
     client_count_ = next_client_count;
     return StatusOr<ApplyResult>(std::move(result));
+}
+
+Status KVStateMachine::advanceAppliedIndex(Index index, Term term, std::string_view config) {
+    if (index == 0 || index != applied_index_ + 1) {
+        return Status::Corruption;
+    }
+
+    rocksdb::WriteBatch batch;
+    batch.SetMaxBytes(batch_byte_limit_);
+    auto next_prefix = prefix_;
+    if (!extendPrefix(next_prefix, index, term, true, config) ||
+        !batch.Put(MetaKey(), EncodeMeta(index, client_count_, next_prefix, identity_)).ok()) {
+        return Status::Unavailable;
+    }
+
+    if (before_batch_write_) {
+        const auto injected = before_batch_write_();
+        if (injected != Status::Ok) {
+            return injected;
+        }
+    }
+
+    rocksdb::WriteOptions write_options;
+    write_options.sync = true;
+    if (!db_->Write(write_options, &batch).ok()) {
+        return Status::Unavailable;
+    }
+    prefix_ = next_prefix;
+    applied_index_ = index;
+    return Status::Ok;
 }
 
 }  // namespace statekv
