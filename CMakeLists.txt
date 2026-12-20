@@ -3,7 +3,7 @@ project(StateKV LANGUAGES CXX)
 
 include(CTest)
 
-add_library(statekv_common STATIC src/common/crc32.cpp)
+add_library(statekv_common STATIC src/common/crc32.cpp src/common/crc32c.cpp)
 target_include_directories(statekv_common PUBLIC include)
 target_compile_features(statekv_common PUBLIC cxx_std_17)
 
@@ -49,8 +49,11 @@ if(STATEKV_BUILD_V4)
     target_link_libraries(statekv_rpc PUBLIC statekv_service statekv_proto)
     add_library(statekv_config STATIC src/config/cluster_config.cpp)
     target_link_libraries(statekv_config PUBLIC statekv_common statekv_proto)
-    add_library(statekv_raft STATIC src/raft/proposal_queue.cpp src/raft/memory_log_store.cpp src/raft/raft_node.cpp)
-    target_link_libraries(statekv_raft PUBLIC statekv_service statekv_proto PRIVATE NuRaft::static_lib)
+    add_library(statekv_raft STATIC src/raft/proposal_queue.cpp src/raft/disk_log_store.cpp src/raft/raft_node.cpp)
+    target_link_libraries(statekv_raft PUBLIC statekv_service statekv_proto PRIVATE statekv_wal RocksDB::rocksdb NuRaft::static_lib)
+    add_library(statekv_wal STATIC src/wal/segmented_wal.cpp)
+    target_include_directories(statekv_wal PUBLIC ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(statekv_wal PUBLIC statekv_common)
 
     add_executable(statekv-server apps/server_main.cpp)
     target_include_directories(statekv-server SYSTEM PRIVATE ${BRPC_INCLUDE_DIRS})
@@ -68,6 +71,7 @@ if(STATEKV_BUILD_V4)
         find_package(GTest REQUIRED MODULE)
         statekv_check_prefix("${GTEST_INCLUDE_DIR}" "${GTEST_LIBRARY}" "${GTEST_MAIN_LIBRARY}")
         add_subdirectory(tests/unit)
+        add_subdirectory(tests/storage)
         # brpc 未做 TSan 插桩，服务对象生命周期与线程交接会产生无法与真实缺陷区分的报告；
         # 自有线程模块（KVService/状态机）的 TSan 覆盖在 tests/unit，brpc 集成在 ASan 下验证。
         if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")

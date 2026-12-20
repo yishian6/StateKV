@@ -1,9 +1,21 @@
 #include <gtest/gtest.h>
 #include <stdexcept>
-#include "raft/memory_log_store.h"
+#include <cstring>
+#include "support/temp_dir.h"
+#include "raft/disk_log_store.h"
 
 namespace {
-using statekv::MemoryLogStore;
+using statekv::DiskLogStore;
+
+auto openWal(const std::string& dir) {
+    statekv::SegmentedWal::Options o;
+    o.directory = dir;
+    o.cluster_id = "test";
+    o.node_id = 1;
+    auto opened = statekv::SegmentedWal::open(o);
+    if (opened.status() != statekv::Status::Ok) throw std::runtime_error("open WAL");
+    return std::move(opened).value();
+}
 
 auto entry(unsigned term) {
     auto data = nuraft::buffer::alloc(1);
@@ -12,8 +24,10 @@ auto entry(unsigned term) {
     return nuraft::cs_new<nuraft::log_entry>(term, data);
 }
 
-TEST(MemoryLogStore, PackRoundTripAndReplaceSuffix) {
-    MemoryLogStore source, dest;
+TEST(DiskLogStore, PackRoundTripAndReplaceSuffix) {
+    statekv::test::TempDir root;
+    DiskLogStore source(openWal(root.path()+"/src"));
+    DiskLogStore dest(openWal(root.path()+"/dst"));
     auto a = entry(1), b = entry(2);
     EXPECT_EQ(source.append(a), 1U);
     EXPECT_EQ(source.append(b), 2U);
@@ -28,9 +42,10 @@ TEST(MemoryLogStore, PackRoundTripAndReplaceSuffix) {
     EXPECT_EQ(dest.term_at(2), 0U);
 }
 
-TEST(MemoryLogStore, RejectsHolesAndMalformedBatchesWithoutChangingSuffix) {
+TEST(DiskLogStore, RejectsHolesAndMalformedBatchesWithoutChangingSuffix) {
     bool failed = false;
-    MemoryLogStore store([&] { failed = true; });
+    statekv::test::TempDir root;
+    DiskLogStore store(openWal(root.path()), [&] { failed = true; });
     auto a = entry(1);
     store.append(a);
     auto pack = store.pack(1, 1);
@@ -54,5 +69,25 @@ TEST(MemoryLogStore, RejectsHolesAndMalformedBatchesWithoutChangingSuffix) {
     EXPECT_FALSE(store.compact(2));
     EXPECT_EQ(store.next_slot(), 2U);
     EXPECT_EQ(store.term_at(1), 1U);
+}
+TEST(DiskLogStore, ReopensPublishedBatchAndRejectsDamagedSuffix) {
+    statekv::test::TempDir root;
+    const auto dir = root.path() + "/dst";
+    DiskLogStore source(openWal(root.path() + "/src"));
+    auto a = entry(2), b = entry(3);
+    source.append(a);
+    source.append(b);
+    auto pack = source.pack(1, 2);
+    {
+        DiskLogStore dest(openWal(dir));
+        dest.apply_pack(1, *pack);
+        auto partial = nuraft::buffer::alloc(pack->size() - 1);
+        std::memcpy(partial->data_begin(), pack->data_begin(), partial->size());
+        EXPECT_THROW(dest.apply_pack(2, *partial), std::runtime_error);
+    }
+    DiskLogStore reopened(openWal(dir));
+    EXPECT_EQ(reopened.next_slot(), 3U);
+    EXPECT_EQ(reopened.term_at(2), 3U);
+    EXPECT_EQ(reopened.entry_at(1)->get_buf().get_byte(), 42);
 }
 }  // namespace

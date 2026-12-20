@@ -448,19 +448,49 @@ TEST(StateMachineTest, AdvanceAppliedIndexForConfigEntries) {
     EXPECT_EQ(get.revision, 2U);
 }
 
-TEST(StateMachineTest, RejectsLegacyCrcMetadata) {
+TEST(StateMachineTest, PrefixTracksEarlierCommandsAndSurvivesFailedBatch) {
+    TempDir a, b;
+    auto left = Open(a.path());
+    auto right = Open(b.path());
+    for (auto* machine : {left.get(), right.get()}) {
+        ASSERT_EQ(machine->advanceAppliedIndex(1, 1, "config"), Status::Ok);
+        auto cmd = MakeCommand(Command::OP_PUT, "k", machine == left.get() ? "A" : "B", "c", 1);
+        ASSERT_EQ(machine->apply(2, Encode(cmd), 2).status(), Status::Ok);
+        ASSERT_EQ(machine->apply(3, Encode(MakeCommand(Command::OP_GET, "k")), 2).status(),
+                  Status::Ok);
+    }
+    const auto prefix = left->appliedPrefix();
+    EXPECT_NE(prefix, right->appliedPrefix());
+    left.reset();
+    left = Open(a.path(), 1024, [] { return Status::Unavailable; });
+    EXPECT_EQ(left->appliedPrefix(), prefix);
+    EXPECT_EQ(left->advanceAppliedIndex(4, 3, "next"), Status::Unavailable);
+    EXPECT_EQ(left->appliedPrefix(), prefix);
+    left.reset();
+    left = Open(a.path());
+    EXPECT_EQ(left->appliedIndex(), 3U);
+    EXPECT_EQ(left->appliedPrefix(), prefix);
+}
+
+TEST(StateMachineTest, RejectsLegacyMetadata) {
     TempDir dir;
     rocksdb::Options options;
     options.create_if_missing = true;
     std::unique_ptr<rocksdb::DB> db;
     ASSERT_TRUE(rocksdb::DB::Open(options, dir.path(), &db).ok());
     std::string legacy(17, 0);
-    legacy[0] = 1;
-    ASSERT_TRUE(db->Put({}, std::string(1, 0), legacy).ok());
-    db.reset();
-    KVStateMachine::Options state;
-    state.db_path = dir.path();
-    EXPECT_EQ(KVStateMachine::open(std::move(state)).status(), Status::Corruption);
+    for (char version : {1, 2}) {
+        legacy[0] = version;
+        ASSERT_TRUE(db->Put({}, std::string(1, 0), legacy).ok());
+        db.reset();
+        KVStateMachine::Options state;
+        state.db_path = dir.path();
+        EXPECT_EQ(KVStateMachine::open(state).status(), Status::Corruption);
+        ASSERT_TRUE(rocksdb::DB::Open(options, dir.path(), &db).ok());
+        std::string stored;
+        ASSERT_TRUE(db->Get({}, std::string(1, 0), &stored).ok());
+        EXPECT_EQ(stored, legacy);
+    }
 }
 
 }  // namespace

@@ -6,6 +6,10 @@
 #include "statekv/raft/raft_node.h"
 
 #include <atomic>
+#include <algorithm>
+#include <cstdlib>
+#include <rocksdb/db.h>
+#include <rocksdb/write_batch.h>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -22,7 +26,7 @@
 #include <libnuraft/nuraft.hxx>
 
 #include "command.pb.h"
-#include "memory_log_store.h"
+#include "disk_log_store.h"
 #include "proposal_queue.h"
 #include "statekv/kv/state_machine.h"
 
@@ -140,6 +144,51 @@ public:
         config_->get_servers().push_back(self_);
     }
 
+    bool open(const RaftNodeOptions& options) {
+        rocksdb::Options db_options;
+        db_options.create_if_missing = options.fresh;
+        db_options.error_if_exists = options.fresh;
+        rocksdb::DB* db = nullptr;
+        if (!rocksdb::DB::Open(db_options, options.data_dir + "/raft_meta", &db).ok()) {
+            return false;
+        }
+        db_.reset(db);
+        const std::string identity = "v1/" + std::to_string(id_) + "/" + options.cluster_id;
+        if (options.fresh) {
+            rocksdb::WriteBatch batch;
+            const auto initial = nuraft::cs_new<nuraft::srv_state>();
+            return batch.Put("identity", identity).ok() &&
+                   batch.Put("state", bytes(initial->serialize())).ok() &&
+                   batch.Put("config", bytes(config_->serialize())).ok() &&
+                   batch.Put("install", "none").ok() && db_->Write(syncOptions(), &batch).ok();
+        }
+        std::string saved, state, config, intent;
+        if (!get("identity", saved) || saved != identity || !get("install", intent) ||
+            intent != "none" || !get("state", state) || !get("config", config) ||
+            state.size() != nuraft::srv_state().serialize()->size() ||
+            config.empty() || config.size() > 1024 * 1024) return false;
+        try {
+            state_ = nuraft::srv_state::deserialize(*buffer(state));
+            config_ = nuraft::cluster_config::deserialize(*buffer(config));
+            if (!state_ || !config_ || bytes(config_->serialize()) != config ||
+                bytes(state_->serialize()) != state) return false;
+            std::set<int> seen;
+            for (const auto& srv : config_->get_servers()) {
+                if (!srv || srv->is_new_joiner() || srv->is_learner() ||
+                    !seen.insert(srv->get_id()).second) return false;
+                const auto found = std::find_if(options.members.begin(), options.members.end(),
+                    [&](const RaftMember& m) {
+                        return static_cast<int>(m.id) == srv->get_id() &&
+                            m.host + ":" + std::to_string(m.raft_port) == srv->get_endpoint();
+                    });
+                if (found == options.members.end()) return false;
+            }
+            return seen.size() == options.members.size();
+        } catch (const std::exception&) {
+            return false;
+        }
+    }
+
     nuraft::ptr<nuraft::cluster_config> load_config() override {
         std::lock_guard<std::mutex> lock(mutex_);
         return config_;
@@ -147,22 +196,24 @@ public:
 
     void save_config(const nuraft::cluster_config& config) override {
         auto encoded = config.serialize();
-        auto saved = nuraft::cluster_config::deserialize(*encoded);
         std::lock_guard<std::mutex> lock(mutex_);
-        config_ = std::move(saved);
+        persist("config", encoded);
+        config_ = nuraft::cluster_config::deserialize(*encoded);
     }
 
     void save_state(const nuraft::srv_state& state) override {
         auto encoded = state.serialize();
-        auto saved = nuraft::srv_state::deserialize(*encoded);
         std::lock_guard<std::mutex> lock(mutex_);
-        state_ = std::move(saved);
+        persist("state", encoded);
+        state_ = nuraft::srv_state::deserialize(*encoded);
     }
 
     nuraft::ptr<nuraft::srv_state> read_state() override {
         std::lock_guard<std::mutex> lock(mutex_);
         return state_;
     }
+
+    void attach(nuraft::ptr<nuraft::log_store> store) { log_store_ = std::move(store); }
 
     nuraft::ptr<nuraft::log_store> load_log_store() override { return log_store_; }
 
@@ -175,6 +226,35 @@ public:
     }
 
 private:
+    static rocksdb::WriteOptions syncOptions() {
+        rocksdb::WriteOptions options;
+        options.sync = true;
+        return options;
+    }
+
+    static std::string bytes(const nuraft::ptr<nuraft::buffer>& data) {
+        return {reinterpret_cast<const char*>(data->data_begin()), data->size()};
+    }
+
+    static nuraft::ptr<nuraft::buffer> buffer(const std::string& data) {
+        auto result = nuraft::buffer::alloc(data.size());
+        std::memcpy(result->data_begin(), data.data(), data.size());
+        return result;
+    }
+
+    bool get(const char* key, std::string& value) {
+        return db_->Get(rocksdb::ReadOptions(), key, &value).ok();
+    }
+
+    void persist(const char* key, const nuraft::ptr<nuraft::buffer>& data) {
+        if (!db_->Put(syncOptions(), key, bytes(data)).ok()) {
+            // void 回调不能返回失败，禁止 NuRaft 在未同步的任期或配置上继续发包。
+            system_exit(1);
+            std::_Exit(EXIT_FAILURE);
+        }
+    }
+
+    std::unique_ptr<rocksdb::DB> db_;
     std::int32_t id_;
     nuraft::ptr<nuraft::log_store> log_store_;
     nuraft::ptr<nuraft::srv_config> self_;
@@ -184,10 +264,21 @@ private:
     std::mutex mutex_;
 };
 
+bool decodeCommand(nuraft::buffer& data, std::string& command) {
+    try {
+        nuraft::buffer_serializer serializer(data);
+        command = serializer.get_str();
+        return serializer.pos() == data.size();
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
 class StateMachineBridge final : public nuraft::state_machine {
 public:
-    StateMachineBridge(KVStateMachine& machine, std::atomic<bool>& fatal)
-        : machine_(machine), fatal_(fatal) {}
+    StateMachineBridge(KVStateMachine& machine, std::atomic<bool>& fatal,
+                       nuraft::ptr<DiskLogStore> store)
+        : machine_(machine), fatal_(fatal), store_(std::move(store)) {}
 
     nuraft::ptr<nuraft::buffer> commit(const nuraft::ulong log_idx,
                                        nuraft::buffer& data) override {
@@ -195,15 +286,12 @@ public:
             return encodeApplyResult(ApplyResult{Status::Unavailable, {}, 0, 0});
         }
         std::string command;
-        try {
-            nuraft::buffer_serializer serializer(data);
-            command = serializer.get_str();
-        } catch (...) {
+        if (!decodeCommand(data, command)) {
             fatal_.store(true, std::memory_order_release);
             return encodeApplyResult(ApplyResult{Status::Corruption, {}, 0, 0});
         }
 
-        auto applied = machine_.apply(static_cast<Index>(log_idx), command);
+        auto applied = machine_.apply(log_idx, command, store_->term_at(log_idx));
         if (applied.status() != Status::Ok) {
             fatal_.store(true, std::memory_order_release);
             return encodeApplyResult(ApplyResult{applied.status(), {}, 0, 0});
@@ -212,11 +300,14 @@ public:
     }
 
     void commit_config(const nuraft::ulong log_idx,
-                       nuraft::ptr<nuraft::cluster_config>&) override {
+                       nuraft::ptr<nuraft::cluster_config>& config) override {
         if (fatal_.load(std::memory_order_acquire)) {
             return;
         }
-        if (machine_.advanceAppliedIndex(static_cast<Index>(log_idx)) != Status::Ok) {
+        const auto encoded = config->serialize();
+        const std::string_view payload(reinterpret_cast<const char*>(encoded->data_begin()),
+                                       encoded->size());
+        if (machine_.advanceAppliedIndex(log_idx, store_->term_at(log_idx), payload) != Status::Ok) {
             fatal_.store(true, std::memory_order_release);
         }
     }
@@ -241,6 +332,7 @@ public:
 private:
     KVStateMachine& machine_;
     std::atomic<bool>& fatal_;
+    nuraft::ptr<DiskLogStore> store_;
 };
 
 }  // namespace
@@ -249,7 +341,7 @@ struct RaftNode::Impl {
     RaftNodeOptions options;
     KVStateMachine& machine;
     std::atomic<bool> fatal{false};
-    nuraft::ptr<MemoryLogStore> log_store;
+    nuraft::ptr<DiskLogStore> log_store;
     nuraft::ptr<StateManager> state_manager;
     nuraft::ptr<StateMachineBridge> state_machine;
     std::unique_ptr<nuraft::raft_launcher> launcher;
@@ -282,7 +374,8 @@ struct RaftNode::Impl {
     }
 
     Status validate() const {
-        if (options.members.size() != 3 || options.request_timeout.count() <= 0 ||
+        if (options.data_dir.empty() || options.cluster_id.empty() ||
+            options.members.size() != 3 || options.request_timeout.count() <= 0 ||
             options.node_id == 0 || findMember(options.node_id) == nullptr ||
             findMember(options.bootstrap_node_id) == nullptr) {
             return Status::InvalidRequest;
@@ -305,13 +398,55 @@ struct RaftNode::Impl {
             return status;
         }
         const auto* self = findMember(options.node_id);
-        log_store = nuraft::cs_new<MemoryLogStore>([this] {
+        auto fail_stop = [this] {
             fatal.store(true, std::memory_order_release);
-        });
+            std::_Exit(EXIT_FAILURE);
+        };
         state_manager = nuraft::cs_new<StateManager>(
-            static_cast<std::int32_t>(options.node_id), endpoint(*self), log_store,
-            [this](int) { fatal.store(true, std::memory_order_release); });
-        state_machine = nuraft::cs_new<StateMachineBridge>(machine, fatal);
+            static_cast<std::int32_t>(options.node_id), endpoint(*self), nullptr,
+            [fail_stop](int) { fail_stop(); });
+        if (!state_manager->open(options)) return Status::Corruption;
+        SegmentedWal::Options storage;
+        storage.directory = options.data_dir + "/raft_wal";
+        storage.cluster_id = options.cluster_id;
+        storage.node_id = options.node_id;
+        storage.protected_index = std::max<Index>(
+            machine.appliedIndex(), state_manager->load_config()->get_log_idx());
+        // 只复算已应用部分。未提交后缀的处理权仍归 NuRaft。
+        storage.verify_record = [this, prefix = KVStateMachine::Prefix{}](
+            Index index, Term term, std::uint16_t type, const std::string& bytes) mutable {
+            if (index > machine.appliedIndex()) return true;
+            std::string command;
+            if (type == nuraft::app_log) {
+                auto data = nuraft::buffer::alloc(bytes.size());
+                std::memcpy(data->data_begin(), bytes.data(), bytes.size());
+                if (!decodeCommand(*data, command)) return false;
+            } else if (type != nuraft::conf) {
+                return false;
+            }
+            return KVStateMachine::extendPrefix(prefix, index, term, type == nuraft::conf,
+                                                type == nuraft::conf ? bytes : command) &&
+                   (index != machine.appliedIndex() || prefix == machine.appliedPrefix());
+        };
+        storage.on_failure = fail_stop;
+        auto opened = SegmentedWal::open(std::move(storage));
+        if (opened.status() != Status::Ok) return opened.status();
+        log_store = nuraft::cs_new<DiskLogStore>(std::move(opened).value(), fail_stop);
+        if (log_store->start_index() != 1) return Status::Corruption;
+        if (!options.fresh) {
+            // M3 不安装快照，持久配置必须能在原始日志中找到同一条配置。
+            const auto config = state_manager->load_config();
+            const auto entry = log_store->entry_at(config->get_log_idx());
+            const auto bytes = config->serialize();
+            if (!entry || entry->get_val_type() != nuraft::conf ||
+                entry->get_buf().size() != bytes->size() ||
+                std::memcmp(entry->get_buf().data_begin(), bytes->data_begin(), bytes->size()) != 0 ||
+                log_store->last_entry()->get_term() > state_manager->read_state()->get_term()) {
+                return Status::Corruption;
+            }
+        }
+        state_manager->attach(log_store);
+        state_machine = nuraft::cs_new<StateMachineBridge>(machine, fatal, log_store);
         launcher = std::make_unique<nuraft::raft_launcher>();
 
         nuraft::asio_service::options asio_options;
@@ -323,7 +458,7 @@ struct RaftNode::Impl {
         params.use_new_joiner_type_ = true;
         nuraft::raft_server::init_options init_options;
         init_options.skip_initial_election_timeout_ =
-            options.node_id != options.bootstrap_node_id;
+            options.fresh && options.node_id != options.bootstrap_node_id;
 
         raft = launcher->init(state_machine, state_manager, nullptr,
                               static_cast<int>(self->raft_port), asio_options, params,
@@ -360,7 +495,7 @@ struct RaftNode::Impl {
 
     Status establish(std::chrono::milliseconds timeout) {
         const auto deadline = std::chrono::steady_clock::now() + timeout;
-        if (options.node_id == options.bootstrap_node_id) {
+        if (options.fresh && options.node_id == options.bootstrap_node_id) {
             while (!(raft && raft->is_initialized() && raft->is_leader())) {
                 if (fatal.load(std::memory_order_acquire)) {
                     return Status::Unavailable;

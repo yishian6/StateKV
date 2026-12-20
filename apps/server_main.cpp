@@ -1,9 +1,12 @@
 /**
  * @file server_main.cpp
- * @brief M2 单进程节点入口：加载集群配置、启动 NuRaft 与 brpc、按关闭顺序退出。
+ * @brief M3 单进程节点入口：加载集群配置、启动 NuRaft 与 brpc、按关闭顺序退出。
  */
 
 #include <chrono>
+#include <fcntl.h>
+#include <sys/file.h>
+#include "statekv/common/unique_fd.h"
 #include <csignal>
 #include <filesystem>
 #include <iostream>
@@ -71,33 +74,37 @@ int main(int argc, char** argv) {
     }
 
     std::error_code error;
-    const auto state_db_path = std::filesystem::path(node->data_dir) / "state_db";
-    std::filesystem::create_directories(state_db_path, error);
-    if (error) {
-        std::cerr << "cannot create node data directory\n";
+    namespace fs = std::filesystem;
+    const fs::path root(node->data_dir);
+    fs::create_directories(root, error);
+    statekv::UniqueFd lock(::open(root.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC));
+    if (error || !lock || ::flock(lock.get(), LOCK_EX | LOCK_NB) != 0) {
+        std::cerr << "cannot lock node directory\n";
         return 1;
     }
-
-    // 内存日志没有重放来源，打开 RocksDB 前拒绝复用旧目录。
-    if (!std::filesystem::is_empty(state_db_path, error) || error) {
-        std::cerr << "M2 requires an empty state_db directory\n";
+    const bool fresh = fs::is_empty(root, error);
+    const auto state_db_path = root / "state_db";
+    if (error || (!fresh && (!fs::is_regular_file(state_db_path / "CURRENT", error) ||
+                             !fs::is_regular_file(root / "raft_meta/CURRENT", error) ||
+                             !fs::is_regular_file(root / "raft_wal/MANIFEST", error)))) {
+        std::cerr << "incomplete node storage, refusing initialization\n";
         return 1;
     }
     statekv::KVStateMachine::Options state_options;
     state_options.db_path = state_db_path.string();
+    state_options.cluster_id = config.cluster_id;
+    state_options.node_id = node_id;
+    state_options.require_existing = !fresh;
     auto opened = statekv::KVStateMachine::open(std::move(state_options));
     if (opened.status() != statekv::Status::Ok) {
-        std::cerr << "failed to open state_db\n";
+        std::cerr << "failed to open state_db (check identity, format v3 and storage)\n";
         return 1;
     }
     auto machine = std::move(opened).value();
-    if (machine->appliedIndex() != 0) {
-        std::cerr << "M2 uses in-memory Raft log and cannot resume a non-empty state_db; "
-                     "use a fresh data directory\n";
-        return 1;
-    }
-
     statekv::RaftNodeOptions raft_options;
+    raft_options.fresh = fresh;
+    raft_options.data_dir = root.string();
+    raft_options.cluster_id = config.cluster_id;
     raft_options.node_id = node_id;
     raft_options.bootstrap_node_id = config.bootstrap_node_id;
     for (const auto& member : config.nodes) {

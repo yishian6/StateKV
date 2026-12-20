@@ -6,7 +6,9 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
+#include <string_view>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -48,8 +50,17 @@ struct ApplyResult {
  */
 class KVStateMachine {
 public:
+    using Prefix = std::array<unsigned char, 32>;
+    // 启动扫描与正常提交共用相同的定长头、类型标记和原始载荷。
+    static bool extendPrefix(Prefix& prefix, Index index, Term term,
+                             bool configuration, std::string_view payload);
+    const Prefix& appliedPrefix() const noexcept { return prefix_; }
+
     struct Options {
         std::string db_path;                     ///< 节点独立的 state_db 目录。
+        std::string cluster_id;
+        std::uint32_t node_id = 0;
+        bool require_existing = false;
         std::size_t max_clients = 1024;          ///< 允许注册的 client 数量上限。
         /**
          * @brief 批次写入前的测试注入点。
@@ -80,14 +91,14 @@ public:
      * @note client 的连续序号规则：新 client 必须从 1 开始；跳号、旧号或同号不同摘要
      *       只返回业务失败，不更新去重记录。达到 max_clients 时新 client 返回 Busy。
      */
-    StatusOr<ApplyResult> apply(Index index, const std::string& command);
+    StatusOr<ApplyResult> apply(Index index, const std::string& command, Term term = 0);
 
     /**
      * @brief 为没有业务载荷的已提交日志（如 Raft 配置项）推进应用进度。
      * @param index 必须等于当前 applied_index + 1。
      * @note 仅同步写入元数据，不修改业务数据、去重记录和 client 计数。
      */
-    Status advanceAppliedIndex(Index index);
+    Status advanceAppliedIndex(Index index, Term term = 0, std::string_view config = {});
 
     /// 最近一次成功批次写入后的 applied_index。
     Index appliedIndex() const noexcept { return applied_index_; }
@@ -99,6 +110,8 @@ private:
     std::size_t max_clients_;
     std::function<Status()> before_batch_write_;
     std::size_t batch_byte_limit_;
+    Prefix prefix_{};
+    std::string identity_;
     Index applied_index_ = 0;
     std::uint64_t client_count_ = 0;
 };

@@ -1,6 +1,6 @@
 /**
  * @file raft_node.h
- * @brief 定义 M2 三节点实验用的 NuRaft 适配节点。
+ * @brief 定义 M3 三节点用的 NuRaft 适配节点。
  */
 
 #pragma once
@@ -25,6 +25,9 @@ struct RaftMember {
 };
 
 struct RaftNodeOptions {
+    std::string data_dir;
+    std::string cluster_id;
+    bool fresh = false;
     std::uint32_t node_id = 0;
     std::uint32_t bootstrap_node_id = 0;
     std::vector<RaftMember> members;
@@ -35,7 +38,7 @@ struct RaftNodeOptions {
 /**
  * @brief 把业务命令提交给 NuRaft，并在提交回调中应用状态机。
  *
- * M2 只使用内存日志与内存状态管理，不支持进程重启后的日志恢复。
+ * 重启时从分段 WAL 和 raft_meta 加载日志、配置与任期投票。
  * bootstrap 节点负责选举后逐个加入其余成员；所有节点在配置包含全部正常成员后才对外开放业务。
  * 提交队列有界；worker 线程负责 append_entries，NuRaft 提交线程独占访问 KVStateMachine。
  */

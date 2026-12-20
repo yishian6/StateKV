@@ -1,4 +1,4 @@
-"""Three-process M2 smoke test: configurable nodes, leader routing, CAS and failover."""
+"""Three-process M3 smoke test: configurable nodes, leader routing, CAS and failover."""
 
 import re
 import select
@@ -243,10 +243,26 @@ def run(server, cli, directory):
         victim.kill()
         if victim.wait(timeout=5) != -9:
             raise RuntimeError("expected SIGKILL for leader")
-        restart = subprocess.run(
-            [server, "--config", str(config_path), "--node", str(leader)],
-            capture_output=True, text=True, timeout=5)
-        assert restart.returncode == 1 and "empty state_db" in restart.stderr, restart.stderr
+        # An existing identity must never be adopted by another cluster.
+        wrong = directory / "wrong.textproto"
+        wrong.write_text(config_path.read_text().replace("statekv-test", "wrong-cluster"))
+        invalid = subprocess.run(
+            [server, "--config", str(wrong), "--node", str(leader)],
+            capture_output=True, text=True, timeout=10)
+        assert invalid.returncode == 1 and "failed to open state_db" in invalid.stderr, invalid
+        root = directory / f"n{leader}"
+        for name in ("raft_meta", "raft_wal", "state_db"):
+            missing = root / name
+            backup = root / "held"
+            missing.rename(backup)
+            try:
+                rejected = subprocess.run(
+                    [server, "--config", str(config_path), "--node", str(leader)],
+                    capture_output=True, text=True, timeout=10)
+                assert rejected.returncode == 1 and "incomplete node storage" in rejected.stderr
+                assert not missing.exists()
+            finally:
+                backup.rename(missing)
         alive = sorted(nodes)
         new_leader = find_leader(alive)
         print(f"new leader={new_leader}", flush=True)
@@ -293,6 +309,17 @@ def run(server, cli, directory):
                                       "KV_STATUS_UNAVAILABLE"}, result
             assert nodes[new_leader].poll() is None
             print("minority rejected:", result, flush=True)
+
+        # The original leader must reopen its data and join the remaining voter.
+        nodes[leader] = launch(leader)
+        wait_tcp(ports[leader - 1], nodes, 30)
+        restored = find_leader(sorted(nodes))
+        retry = invoke(restored, *lost)
+        assert status(retry) == "KV_STATUS_OK" and revision(retry) == revision(recovered), retry
+        replay = invoke(restored, "--client-id", "writer", "--request-id", "3",
+                        "cas", "key", str(first_revision), "bad")
+        assert status(replay) == "KV_STATUS_CONFLICT", replay
+        print("restarted voter restored quorum and dedup:", retry, flush=True)
     finally:
         for child in nodes.values():
             if child.poll() is None:
