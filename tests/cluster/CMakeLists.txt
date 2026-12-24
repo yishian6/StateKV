@@ -37,3 +37,8 @@ if(CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo)$")
         recovery_test(${scenario})
     endforeach()
 endif()
+
+add_test(NAME statekv_snapshot_restart
+    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/snapshot_test.py
+            $<TARGET_FILE:statekv-server> $<TARGET_FILE:statekv-cli>)
+set_tests_properties(statekv_snapshot_restart PROPERTIES TIMEOUT 180)

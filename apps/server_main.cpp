@@ -31,17 +31,20 @@ volatile std::sig_atomic_t stop_requested = 0;
 void handleSignal(int) { stop_requested = 1; }
 
 void printUsage(const char* program) {
-    std::cerr << "usage: " << program << " --config FILE --node ID\n";
+    std::cerr << "usage: " << program << " --config FILE --node ID [--checkpoint-only]\n";
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+    bool checkpoint_only = false;
     std::string config_path;
     std::uint32_t node_id = 0;
     for (int index = 1; index < argc; ++index) {
         const std::string argument = argv[index];
-        if (argument == "--config" && index + 1 < argc) {
+        if (argument == "--checkpoint-only") {
+            checkpoint_only = true;
+        } else if (argument == "--config" && index + 1 < argc) {
             config_path = argv[++index];
         } else if (argument == "--node" && index + 1 < argc) {
             const std::string_view token(argv[++index]);
@@ -76,7 +79,7 @@ int main(int argc, char** argv) {
     std::error_code error;
     namespace fs = std::filesystem;
     const fs::path root(node->data_dir);
-    fs::create_directories(root, error);
+    if (!checkpoint_only) fs::create_directories(root, error);
     statekv::UniqueFd lock(::open(root.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC));
     if (error || !lock || ::flock(lock.get(), LOCK_EX | LOCK_NB) != 0) {
         std::cerr << "cannot lock node directory\n";
@@ -84,7 +87,7 @@ int main(int argc, char** argv) {
     }
     const bool fresh = fs::is_empty(root, error);
     const auto state_db_path = root / "state_db";
-    if (error || (!fresh && (!fs::is_regular_file(state_db_path / "CURRENT", error) ||
+    if (error || (fresh && checkpoint_only) || (!fresh && (!fs::is_regular_file(state_db_path / "CURRENT", error) ||
                              !fs::is_regular_file(root / "raft_meta/CURRENT", error) ||
                              !fs::is_regular_file(root / "raft_wal/MANIFEST", error)))) {
         std::cerr << "incomplete node storage, refusing initialization\n";
@@ -112,6 +115,15 @@ int main(int argc, char** argv) {
             statekv::RaftMember{member.id, member.host, member.raft_port});
     }
 
+    if (checkpoint_only) {
+        const auto result = statekv::RaftNode::checkpointOffline(std::move(raft_options), *machine);
+        if (result != statekv::Status::Ok) {
+            std::cerr << "checkpoint failed, status=" << static_cast<int>(result) << '\n';
+            return 1;
+        }
+        std::cout << "published checkpoint index=" << machine->appliedIndex() << '\n';
+        return 0;
+    }
     auto started = statekv::RaftNode::start(std::move(raft_options), *machine);
     if (started.status() != statekv::Status::Ok) {
         std::cerr << "failed to start NuRaft node\n";

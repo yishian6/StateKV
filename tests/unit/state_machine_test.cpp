@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <stdexcept>
@@ -75,6 +76,72 @@ void AdvanceWithNoops(KVStateMachine& machine, Index target) {
         const auto next = machine.appliedIndex() + 1;
         ASSERT_EQ(Apply(machine, next, MakeCommand(Command::OP_NOOP)).status, Status::Ok);
     }
+}
+
+TEST(StateMachineTest, CheckpointPreservesBoundaryIdentityAndCachedConflict) {
+    TempDir dir;
+    KVStateMachine::Options options;
+    options.db_path = dir.path() + "/source";
+    options.cluster_id = "checkpoint-test";
+    options.node_id = 2;
+    options.max_clients = 2;
+    auto opened = KVStateMachine::open(options);
+    ASSERT_EQ(opened.status(), Status::Ok);
+    auto source = std::move(opened).value();
+    const auto conflict = MakeCommand(Command::OP_CAS, "k", "bad", "a", 2, 0);
+    const auto update = MakeCommand(Command::OP_PUT, "k", "saved", "b", 1);
+    ASSERT_EQ(Apply(*source, 1, MakeCommand(Command::OP_PUT, "k", "first", "a", 1)).status,
+              Status::Ok);
+    ASSERT_EQ(Apply(*source, 2, conflict).status, Status::Conflict);
+    ASSERT_EQ(Apply(*source, 3, update).revision, 3U);
+    ASSERT_EQ(source->advanceAppliedIndex(4, 2, "config"), Status::Ok);
+    const auto prefix = source->appliedPrefix();
+    options.db_path = dir.path() + "/copy";
+    ASSERT_EQ(source->createCheckpoint(4, options.db_path), Status::Ok);
+    ASSERT_EQ(Apply(*source, 5, MakeCommand(Command::OP_PUT, "k", "later", "b", 2)).revision,
+              5U);
+    EXPECT_EQ(source->createCheckpoint(5, options.db_path), Status::Unavailable);
+    source.reset();
+
+    options.require_existing = true;
+    options.node_id = 3;
+    ASSERT_EQ(KVStateMachine::open(options).status(), Status::Corruption);
+    options.node_id = 2;
+    auto restored = KVStateMachine::open(options);
+    ASSERT_EQ(restored.status(), Status::Ok);
+    auto copy = std::move(restored).value();
+    EXPECT_EQ(copy->appliedIndex(), 4U);
+    EXPECT_EQ(copy->appliedPrefix(), prefix);
+    const auto read = Apply(*copy, 5, MakeCommand(Command::OP_GET, "k"));
+    EXPECT_EQ(read.value, "saved");
+    EXPECT_EQ(read.revision, 3U);
+    // 重算冲突会得到版本 3，缓存必须返回最初的版本 1。
+    const auto retry = Apply(*copy, 6, conflict);
+    EXPECT_EQ(retry.status, Status::Conflict);
+    EXPECT_EQ(retry.revision, 1U);
+    EXPECT_EQ(Apply(*copy, 7, update).revision, 3U);
+    EXPECT_EQ(Apply(*copy, 8, MakeCommand(Command::OP_PUT, "k", "x", "c", 1)).status,
+              Status::Busy);
+}
+
+TEST(StateMachineTest, CheckpointRejectsInvalidBoundaryAndPathWithoutAdvancing) {
+    TempDir dir;
+    auto machine = Open(dir.path() + "/source");
+    const auto path = dir.path() + "/copy";
+    EXPECT_EQ(machine->createCheckpoint(0, path), Status::InvalidRequest);
+    AdvanceWithNoops(*machine, 2);
+    const auto prefix = machine->appliedPrefix();
+    EXPECT_EQ(machine->createCheckpoint(1, path), Status::Conflict);
+    EXPECT_EQ(machine->createCheckpoint(3, path), Status::Conflict);
+    EXPECT_EQ(machine->createCheckpoint(2, ""), Status::InvalidRequest);
+    EXPECT_EQ(machine->createCheckpoint(2, "relative"), Status::InvalidRequest);
+    EXPECT_EQ(machine->createCheckpoint(2, path + char(0) + "suffix"), Status::InvalidRequest);
+    EXPECT_EQ(machine->createCheckpoint(2, path + "/missing"), Status::Unavailable);
+    EXPECT_FALSE(std::filesystem::exists(path));
+    EXPECT_EQ(machine->appliedIndex(), 2U);
+    EXPECT_EQ(machine->appliedPrefix(), prefix);
+    ASSERT_EQ(machine->advanceAppliedIndex(3, 1, "config"), Status::Ok);
+    EXPECT_EQ(machine->createCheckpoint(3, path), Status::Ok);
 }
 
 TEST(StateMachineTest, Section63SequenceAndRetrySemantics) {

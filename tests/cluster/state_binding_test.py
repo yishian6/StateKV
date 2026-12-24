@@ -8,7 +8,7 @@ from pathlib import Path
 from cluster_test import free_ports, wait_tcp, write_config
 
 
-def prepare(root, ports, cluster, value):
+def prepare(server, cli, root, ports, cluster, value):
     root.mkdir()
     config = write_config(root, ports)
     config.write_text(config.read_text().replace("statekv-test", cluster))
@@ -67,9 +67,9 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="statekv-binding-") as tmp:
         root = Path(tmp)
         ports = free_ports()
-        prepare(root / "foreign", ports, "other", "foreign")
-        prepare(root / "diverged", ports, "local", "another")
-        config = prepare(root / "local", ports, "local", "correct")
+        prepare(server, cli, root / "foreign", ports, "other", "foreign")
+        prepare(server, cli, root / "diverged", ports, "local", "another")
+        config = prepare(server, cli, root / "local", ports, "local", "correct")
         reject(config, root / "foreign/n1/state_db", "failed to open state_db")
         reject(config, root / "local/n2/state_db", "failed to open state_db")
         reject(config, root / "diverged/n1/state_db", "prefix mismatch")

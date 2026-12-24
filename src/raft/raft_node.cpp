@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <iostream>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -27,6 +28,7 @@
 
 #include "command.pb.h"
 #include "disk_log_store.h"
+#include "snapshot_store.h"
 #include "proposal_queue.h"
 #include "statekv/kv/state_machine.h"
 
@@ -392,7 +394,7 @@ struct RaftNode::Impl {
         return Status::Ok;
     }
 
-    Status initialize() {
+    Status initialize(bool checkpoint_only = false) {
         const auto status = validate();
         if (status != Status::Ok) {
             return status;
@@ -406,6 +408,14 @@ struct RaftNode::Impl {
             static_cast<std::int32_t>(options.node_id), endpoint(*self), nullptr,
             [fail_stop](int) { fail_stop(); });
         if (!state_manager->open(options)) return Status::Corruption;
+        SnapshotStore snapshots(options.data_dir, options.cluster_id, options.node_id, machine);
+        const auto latest = snapshots.loadLatest();
+        if (latest.status() != Status::Ok && latest.status() != Status::NotFound) {
+            std::cerr << "snapshot validation failed at " << options.data_dir
+                      << "/snapshots, status=" << static_cast<int>(latest.status()) << '\n';
+            return latest.status();
+        }
+        SnapshotBoundary applied;
         SegmentedWal::Options storage;
 #ifdef STATEKV_TEST_SMALL_SEGMENTS
         storage.segment_size = 1024;
@@ -415,9 +425,9 @@ struct RaftNode::Impl {
         storage.node_id = options.node_id;
         storage.protected_index = std::max<Index>(
             machine.appliedIndex(), state_manager->load_config()->get_log_idx());
-        // 只复算已应用部分。未提交后缀的处理权仍归 NuRaft。
-        storage.verify_record = [this, prefix = KVStateMachine::Prefix{}](
-            Index index, Term term, std::uint16_t type, const std::string& bytes) mutable {
+        // open 同步扫描后清空 verify_record。只复算已应用部分，未提交后缀交给 NuRaft。
+        storage.verify_record = [this, &latest, &applied](
+            Index index, Term term, std::uint16_t type, const std::string& bytes) {
             if (index > machine.appliedIndex()) return true;
             std::string command;
             if (type == nuraft::app_log) {
@@ -427,17 +437,31 @@ struct RaftNode::Impl {
             } else if (type != nuraft::conf) {
                 return false;
             }
-            return KVStateMachine::extendPrefix(prefix, index, term, type == nuraft::conf,
-                                                type == nuraft::conf ? bytes : command) &&
-                   (index != machine.appliedIndex() || prefix == machine.appliedPrefix());
+            if (type == nuraft::conf) {
+                applied.config_index = index;
+                applied.config = bytes;
+            }
+            applied.index = index;
+            applied.term = term;
+            if (!KVStateMachine::extendPrefix(applied.prefix, index, term, type == nuraft::conf,
+                                              type == nuraft::conf ? bytes : command)) return false;
+            // 在 S 处比较当时的配置。之后的已提交配置可以不同。
+            if (latest.status() == Status::Ok && index == latest.value().index) {
+                const auto& saved = latest.value();
+                if (saved.term != term || saved.prefix != applied.prefix ||
+                    saved.config_index != applied.config_index || saved.config != applied.config)
+                    return false;
+            }
+            return index != machine.appliedIndex() || applied.prefix == machine.appliedPrefix();
         };
         storage.on_failure = fail_stop;
         auto opened = SegmentedWal::open(std::move(storage));
         if (opened.status() != Status::Ok) return opened.status();
         log_store = nuraft::cs_new<DiskLogStore>(std::move(opened).value(), fail_stop);
-        if (log_store->start_index() != 1) return Status::Corruption;
+        if (log_store->start_index() != 1 || applied.index != machine.appliedIndex())
+            return Status::Corruption;
         if (!options.fresh) {
-            // M3 不安装快照，持久配置必须能在原始日志中找到同一条配置。
+            // 保留完整 WAL 时，持久配置必须能在原始日志中找到同一条配置。
             const auto config = state_manager->load_config();
             const auto entry = log_store->entry_at(config->get_log_idx());
             const auto bytes = config->serialize();
@@ -448,6 +472,7 @@ struct RaftNode::Impl {
                 return Status::Corruption;
             }
         }
+        if (checkpoint_only) return snapshots.publish(applied);
         state_manager->attach(log_store);
         state_machine = nuraft::cs_new<StateMachineBridge>(machine, fatal, log_store);
         launcher = std::make_unique<nuraft::raft_launcher>();
@@ -667,6 +692,12 @@ StatusOr<std::unique_ptr<RaftNode>> RaftNode::start(RaftNodeOptions options,
     }
     return StatusOr<std::unique_ptr<RaftNode>>(
         std::unique_ptr<RaftNode>(new RaftNode(std::move(impl))));
+}
+
+Status RaftNode::checkpointOffline(RaftNodeOptions options, KVStateMachine& machine) {
+    if (options.fresh) return Status::InvalidRequest;
+    Impl impl(std::move(options), machine);
+    return impl.initialize(true);
 }
 
 SubmitOutcome RaftNode::trySubmit(std::string command, Completion completion) {

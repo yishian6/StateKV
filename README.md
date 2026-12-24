@@ -10,6 +10,7 @@ StateKV 是一个面向 Linux 的 C++17 分布式键值存储项目，目标是�
 - **M1 状态机与 brpc 入口已完成（单进程直接 apply）**：命令编码、CAS 语义、写去重、client 容量、同批持久化，以及 Read/Mutate 校验、有界队列、唯一完成权、响应丢失重试、并发 CAS 和关停排空均已实现。单元测试位于 `tests/unit/`，brpc 集成测试位于 `tests/integration/`。设计细节见本地 `docs/StateKV-v4.0.md`。
 - **M2 三节点（内存日志）**：集群成员由配置文件描述，固定三个投票节点；引导节点启动后逐个加入其余节点，三成员就绪后才开放 brpc 业务端口。已接通 NuRaft 提案、状态机应用、Leader 路由、日志读、并发 CAS 与杀主后的重试去重。三进程集群测试位于 `tests/cluster/`。M2 使用内存日志/状态管理，进程重启恢复留待 M3 的 WAL。
 - **M3 磁盘（已通过验收）**：自研分段 WAL 核心已独立完成，包含 MANIFEST、段文件、CRC32C、滚动、冲突/压缩新代发布、尾部截断恢复与损坏拒启；`tests/storage/segmented_wal_test.cpp` 已覆盖。WAL v2 使用 36 字节记录头，恢复时先校验头部 CRC32C 和索引，拒绝打开 v1 格式。NuRaft 已接入 `DiskLogStore`，整批替换使用一次清单发布。独立 RocksDB `raft_meta` 同步保存节点身份、任期投票和配置。
+- **M4 交付（进行中）**。状态机支持在当前已应用索引生成本地 RocksDB Checkpoint，创建后只读校验 SST 校验和及 v3 元数据。该接口由状态机所有者串行调用，校验期间会暂停应用。服务端尚未启用自动快照、跨节点安装或日志清理。
 
 ## M1 运行约定
 
@@ -49,6 +50,22 @@ cli=./build/debug-asan/statekv-cli
 首次引导使用空的节点目录。已完成三节点引导的节点可用原配置和原目录重启，服务会独占锁定目录，检查 `state_db`、`raft_meta`、`raft_wal`、成员身份、配置日志与进度。缺少任一组件、引导中断或使用 M2 目录时会拒启，不能通过删除局部文件恢复。请保留故障目录。状态机每批同步记录集群 ID、节点 ID 和已应用日志的累计 SHA-256。启动扫描只校验到 `applied_index`，包含配置、读取、写入和重复命令。日志后缀仍由 NuRaft 判定是否提交。可用 `ctest --preset release -R statekv_state_binding --output-on-failure` 复验跨集群、跨节点以及同身份不同历史的拒启行为。快照安装和整群掉电恢复尚未验收。
 
 `ctest --preset release -R statekv_wal_fault_tests --output-on-failure` 对追加、冲突替换、压缩和整批替换逐个注入系统调用失败或进程退出。另用断电模型分别跟踪文件内容和目录项，重开时丢弃未同步写，仅覆盖已初始化的 WAL。
+
+## M4.2 离线发布本地快照
+
+选择已完成引导、已有应用进度的节点。先停止这一台，保留另两台在线。以下示例在仓库根目录执行，使用配置中的 2 号节点。
+
+```bash
+./build/release/statekv-server --config config/cluster.textproto --node 2 --checkpoint-only
+# 输出 published checkpoint index=... 并退出后，按原配置启动
+./build/release/statekv-server --config config/cluster.textproto --node 2
+```
+
+离线命令独占节点目录，不监听端口。程序先核对现有数据库与完整 WAL，再按当前已应用索引创建副本。同一索引重复发布会返回冲突，进度推进后才能生成新一代。快照位于节点目录下的 `snapshots/gen-*/db`，唯一发布依据为 `snapshots/MANIFEST`。清单格式见 [snapshot.proto](proto/snapshot.proto)，末尾附小端 CRC32C。
+
+重启时无正式清单仍按完整 WAL 启动。有清单时，启动会核对清单、每个文件、业务库身份和进度，并在 WAL 中核对快照处的任期、配置和前缀。校验失败时保留目录排查。发布失败后可能留下未引用目录，改名后目录同步失败也可能留下完整的新清单。不要根据目录名猜测当前版本。
+
+本阶段保留旧代和完整日志，尚无自动清理。副本可能与源库共享 SST 硬链接，不要原地编辑文件。此功能不能修复缺失的业务库，也不支持把副本直接复制给其他节点。可运行 `ctest --preset release -R 'statekv_(snapshot|raft_tests)' --output-on-failure` 复验。
 
 ## V4 依赖与 M0 验证
 

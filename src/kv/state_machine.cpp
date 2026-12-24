@@ -17,6 +17,7 @@
 #include <rocksdb/db.h>
 #include <rocksdb/iterator.h>
 #include <rocksdb/options.h>
+#include <rocksdb/utilities/checkpoint.h>
 #include <rocksdb/write_batch.h>
 
 #include <openssl/evp.h>
@@ -103,6 +104,10 @@ struct ClientRecord {
     Digest digest{};
     ApplyResult result;
 };
+
+Status checkpointFailure(const rocksdb::Status& status) {
+    return status.IsCorruption() ? Status::Corruption : Status::Unavailable;
+}
 
 std::string EncodeMeta(Index applied_index, std::uint64_t client_count,
                        const Digest& prefix, const std::string& identity) {
@@ -361,6 +366,46 @@ StatusOr<std::unique_ptr<KVStateMachine>> KVStateMachine::open(Options options) 
     machine->applied_index_ = applied_index;
     machine->client_count_ = client_count;
     return StatusOr<std::unique_ptr<KVStateMachine>>(std::move(machine));
+}
+
+Status KVStateMachine::createCheckpoint(Index expected, const std::string& path) {
+    if (expected == 0 || path.empty() || path.front() != '/' ||
+        path.find('\0') != std::string::npos) {
+        return Status::InvalidRequest;
+    }
+    if (expected != applied_index_) return Status::Conflict;
+
+    rocksdb::Checkpoint* raw = nullptr;
+    const auto created = rocksdb::Checkpoint::Create(db_.get(), &raw);
+    std::unique_ptr<rocksdb::Checkpoint> checkpoint(raw);
+    if (!created.ok()) return checkpointFailure(created);
+    const auto saved = checkpoint->CreateCheckpoint(path);
+    if (!saved.ok()) return checkpointFailure(saved);
+
+    return verifyCheckpoint(path, expected, prefix_);
+}
+
+Status KVStateMachine::verifyCheckpoint(const std::string& path, Index expected,
+                                        const Prefix& prefix) const {
+    // 只读复核，避免正常打开流程在副本缺失时初始化空库。
+    std::unique_ptr<rocksdb::DB> copy;
+    const auto opened = rocksdb::DB::OpenForReadOnly(rocksdb::Options(), path, &copy);
+    if (!opened.ok()) return checkpointFailure(opened);
+    const auto verified = copy->VerifyChecksum(rocksdb::ReadOptions());
+    if (!verified.ok()) return checkpointFailure(verified);
+    std::string meta;
+    const auto read = copy->Get(rocksdb::ReadOptions(), MetaKey(), &meta);
+    if (read.IsNotFound()) return Status::Corruption;
+    if (!read.ok()) return checkpointFailure(read);
+    Index index = 0;
+    std::uint64_t clients = 0;
+    Prefix stored{};
+    if (!DecodeMeta(meta, index, clients, stored, identity_) || index != expected ||
+        stored != prefix || clients > client_count_ ||
+        (index == applied_index_ && clients != client_count_)) {
+        return Status::Corruption;
+    }
+    return Status::Ok;
 }
 
 StatusOr<ApplyResult> KVStateMachine::apply(Index index, const std::string& bytes, Term term) {
