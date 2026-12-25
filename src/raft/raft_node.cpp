@@ -30,6 +30,7 @@
 
 #include "command.pb.h"
 #include "disk_log_store.h"
+#include "log_compaction.h"
 #include "snapshot_store.h"
 #include "snapshot_install.h"
 #include "snapshot_source.h"
@@ -273,6 +274,10 @@ private:
     std::mutex mutex_;
 };
 
+std::string bytesOf(const nuraft::ptr<nuraft::buffer>& data) {
+    return {reinterpret_cast<const char*>(data->data_begin()), data->size()};
+}
+
 bool decodeCommand(nuraft::buffer& data, std::string& command) {
     try {
         nuraft::buffer_serializer serializer(data);
@@ -384,6 +389,22 @@ public:
                                                      options_.node_id, machine_));
     }
 
+    SnapshotStore snapshots() const {
+        return SnapshotStore(options_.data_dir, options_.cluster_id, options_.node_id, machine_);
+    }
+
+    Status compact(const SegmentedWal& wal, Index through) {
+        auto manager = manager_.lock();
+        if (!manager) return Status::Unavailable;
+        if (!authorized || through != authorized) return Status::StaleRequest;
+        authorized = 0;
+        return prepareLogCompaction(manager->metadata(), wal, through, published);
+    }
+
+    // NuRaft 3.0.0 在快照完成回调内同步调用 compact_async。
+    Index reserved = 0;
+    Index authorized = 0;
+    SnapshotBoundary published;
     std::atomic<Index> progress;
 
 private:
@@ -397,18 +418,6 @@ private:
     std::unique_ptr<SnapshotStream> receiver_;
     std::optional<v4::SnapshotManifest> pending_;
 };
-
-#ifdef STATEKV_TEST_SMALL_SEGMENTS
-// 只在集群测试程序中限制 NuRaft 可读取的历史，保留磁盘原件用于核对。
-class SnapshotTestStore final : public DiskLogStore {
-public:
-    using DiskLogStore::DiskLogStore;
-    Index floor = 1;
-    nuraft::ulong start_index() const override {
-        return std::max<nuraft::ulong>(floor, DiskLogStore::start_index());
-    }
-};
-#endif
 
 class StateMachineBridge final : public nuraft::state_machine {
 public:
@@ -473,14 +482,44 @@ public:
 
     nuraft::ulong last_commit_index() override { return install_->progress.load(); }
 
-    void create_snapshot(nuraft::snapshot&,
+    void create_snapshot(nuraft::snapshot& s,
                          nuraft::async_result<bool>::handler_type& when_done) override {
         bool success = false;
-        nuraft::ptr<std::exception> error(nullptr);
+        nuraft::ptr<std::exception> error;
+        const auto config = s.get_last_config();
+        const Index index = s.get_last_log_idx();
+        auto snapshots = install_->snapshots();
+        if (config && config->get_servers().size() == 3 && config->get_log_idx() <= index &&
+            std::all_of(config->get_servers().begin(), config->get_servers().end(),
+                        [](const auto& member) {
+                            return member && !member->is_new_joiner() && !member->is_learner();
+                        }) &&
+            !fatal_.load() && index == machine_.appliedIndex() && index > install_->reserved) {
+            const auto bytes = config->serialize();
+            SnapshotBoundary b{index, s.get_last_log_term(), config->get_log_idx(),
+                std::string(reinterpret_cast<const char*>(bytes->data_begin()), bytes->size()),
+                machine_.appliedPrefix()};
+            const auto status = snapshots.publish(b, true);
+            if (status == Status::Ok) {
+                auto sender = SnapshotStream::sender(snapshots);
+                if (sender.status() != Status::Ok) std::_Exit(EXIT_FAILURE);
+                setSnapshot(nuraft::cs_new<nuraft::snapshot>(index, b.term, config),
+                            std::move(sender).value());
+                install_->published = std::move(b);
+                install_->authorized = index - install_->reserved;
+                success = true;
+            } else if (status != Status::Conflict) {
+                std::cerr << "snapshot publication failed at " << index << std::endl;
+                std::_Exit(EXIT_FAILURE);
+            }
+        }
         when_done(success, error);
+        install_->authorized = 0;
+        if (success && source_.collect(snapshots) != Status::Ok)
+            std::cerr << "snapshot cleanup deferred at " << index << std::endl;
     }
 
-    bool chk_create_snapshot() override { return false; }
+    bool chk_create_snapshot() override { return !fatal_.load(); }
 
 private:
     KVStateMachine& machine_;
@@ -581,8 +620,8 @@ struct RaftNode::Impl {
                  latest.value().config_index != base.config_index() ||
                  latest.value().config != base.config())) return Status::Corruption;
         } else if (installed.status() != Status::NotFound) return installed.status();
-        const Index base_index = applied.index;
-        const Term base_term = applied.term;
+        const auto installed_index = applied.index;
+        SnapshotBoundary base;
         SegmentedWal::Options storage;
 #ifdef STATEKV_TEST_SMALL_SEGMENTS
         storage.segment_size = 1024;
@@ -592,26 +631,20 @@ struct RaftNode::Impl {
         storage.node_id = options.node_id;
         storage.protected_index = std::max<Index>(
             machine.appliedIndex(), state_manager->load_config()->get_log_idx());
-        // open 同步扫描后清空 verify_record。只复算已应用部分，未提交后缀交给 NuRaft。
+        storage.verify_base = [this, &base, &applied, &latest, installed_index](Index index, Term term) {
+            if (index < installed_index || (index && (latest.status() != Status::Ok ||
+                index > latest.value().index))) return false;
+            auto loaded = loadLogBoundary(state_manager->metadata(), index, term);
+            if (loaded.status() != Status::Ok) return false;
+            base = applied = std::move(loaded).value();
+            return !index || index < latest.value().index ||
+                (index == installed_index && term == latest.value().term &&
+                 base.prefix == latest.value().prefix);
+        };
         storage.verify_record = [this, &latest, &applied](
             Index index, Term term, std::uint16_t type, const std::string& bytes) {
             if (index > machine.appliedIndex()) return true;
-            std::string command;
-            if (type == nuraft::app_log) {
-                auto data = nuraft::buffer::alloc(bytes.size());
-                std::memcpy(data->data_begin(), bytes.data(), bytes.size());
-                if (!decodeCommand(*data, command)) return false;
-            } else if (type != nuraft::conf) {
-                return false;
-            }
-            if (type == nuraft::conf) {
-                applied.config_index = index;
-                applied.config = bytes;
-            }
-            applied.index = index;
-            applied.term = term;
-            if (!KVStateMachine::extendPrefix(applied.prefix, index, term, type == nuraft::conf,
-                                              type == nuraft::conf ? bytes : command)) return false;
+            if (!advanceBoundary(applied, index, term, type, bytes)) return false;
             // 在 S 处比较当时的配置。之后的已提交配置可以不同。
             if (latest.status() == Status::Ok && index == latest.value().index) {
                 const auto& saved = latest.value();
@@ -624,20 +657,17 @@ struct RaftNode::Impl {
         storage.on_failure = fail_stop;
         auto opened = SegmentedWal::open(std::move(storage));
         if (opened.status() != Status::Ok) return opened.status();
+        const auto base_index = base.index;
         const auto boundary = opened.value()->termAt(base_index);
         if (opened.value()->startIndex() != base_index + 1 || boundary.status() != Status::Ok ||
-            boundary.value() != base_term || applied.index != machine.appliedIndex() ||
+            boundary.value() != base.term || applied.index != machine.appliedIndex() ||
             applied.prefix != machine.appliedPrefix()) return Status::Corruption;
         auto install = std::make_shared<OnlineInstall>(options, machine, state_manager);
         DiskLogStore::PrepareInstall prepare = [install](Index index) {
             return install->prepare(index);
         };
-#ifdef STATEKV_TEST_SMALL_SEGMENTS
-        auto test_store = nuraft::cs_new<SnapshotTestStore>(std::move(opened).value(), fail_stop, prepare);
-        log_store = test_store;
-#else
-        log_store = nuraft::cs_new<DiskLogStore>(std::move(opened).value(), fail_stop, prepare);
-#endif
+        log_store = nuraft::cs_new<DiskLogStore>(std::move(opened).value(), fail_stop, prepare,
+            [install](const SegmentedWal& wal, Index through) { return install->compact(wal, through); });
         if (!options.fresh &&
             log_store->last_entry()->get_term() > state_manager->read_state()->get_term())
             return Status::Corruption;
@@ -653,19 +683,13 @@ struct RaftNode::Impl {
             }
         }
         if (base_index && state_manager->load_config()->get_log_idx() <= base_index &&
-            state_manager->load_config()->get_log_idx() != installed.value().config_index())
+            (state_manager->load_config()->get_log_idx() != base.config_index ||
+             base.config != bytesOf(state_manager->load_config()->serialize())))
             return Status::Corruption;
         if (checkpoint_only) return snapshots.publish(applied);
         state_manager->attach(log_store);
         state_machine = nuraft::cs_new<StateMachineBridge>(machine, fatal, log_store, install);
-        bool expose = base_index != 0;
-#ifdef STATEKV_TEST_SMALL_SEGMENTS
-        if (!base_index && latest.status() == Status::Ok) {
-            test_store->floor = latest.value().index + 1;
-            expose = true;
-        }
-#endif
-        if (expose) {
+        if (latest.status() == Status::Ok) {
             const auto& saved = latest.value();
             const auto local_config = state_manager->load_config();
             const auto encoded = local_config->serialize();
@@ -680,6 +704,8 @@ struct RaftNode::Impl {
             if (snap_config->get_log_idx() != saved.config_index) return Status::Corruption;
             auto sender = SnapshotStream::sender(snapshots);
             if (sender.status() != Status::Ok) return sender.status();
+            if (snapshots.collectOnStartup() != Status::Ok)
+                std::cerr << "deferred cleanup of retired snapshot generations" << std::endl;
             state_machine->setSnapshot(nuraft::cs_new<nuraft::snapshot>(
                 saved.index, saved.term, snap_config), std::move(sender).value());
         }
@@ -690,7 +716,16 @@ struct RaftNode::Impl {
         nuraft::raft_params params;
         params.return_method_ = nuraft::raft_params::async_handler;
         params.parallel_log_appending_ = false;
-        params.snapshot_distance_ = 0;
+        params.snapshot_distance_ = 10000;
+        params.reserved_log_items_ = 5000;
+#ifdef STATEKV_TEST_SMALL_SEGMENTS
+        const char* scenario = std::getenv("SKV_FAULT");
+        if (scenario && std::string_view(scenario).find("snapshot") == 0) {
+            params.snapshot_distance_ = 12;
+            params.reserved_log_items_ = 4;
+        }
+#endif
+        install->reserved = params.reserved_log_items_;
         params.use_new_joiner_type_ = true;
         nuraft::raft_server::init_options init_options;
         init_options.raft_callback_ = [install](auto type, auto* param) {

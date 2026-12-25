@@ -14,11 +14,28 @@ class SnapshotSource {
     };
     using Pin = std::shared_ptr<const Published>;
     Pin published_;
+    // 发布和回收只有状态机所有者执行。读取线程持 Pin，不接触此列表。
+    std::vector<std::pair<std::string, std::weak_ptr<const Published>>> retired_;
 
 public:
     void publish(nuraft::ptr<nuraft::snapshot> snapshot, std::unique_ptr<SnapshotStream> stream) {
         Pin next = std::make_shared<Published>(Published{std::move(snapshot), std::move(stream)});
-        std::atomic_store(&published_, std::move(next));
+        auto old = std::atomic_exchange(&published_, next);
+        if (old && old->stream->generation() != next->stream->generation())
+            retired_.emplace_back(old->stream->generation(), old);
+    }
+
+    Status collect(const SnapshotStore& store) {
+        for (auto it = retired_.begin(); it != retired_.end();) {
+            if (!it->second.expired()) {
+                ++it;
+                continue;
+            }
+            const auto status = store.retire(it->first);
+            if (status != Status::Ok) return status;
+            it = retired_.erase(it);
+        }
+        return Status::Ok;
     }
 
     nuraft::ptr<nuraft::snapshot> latest() const {

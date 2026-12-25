@@ -610,6 +610,8 @@ struct SegmentedWal::Impl {
             return Status::Corruption;
         }
 
+        if (options.verify_base && !options.verify_base(manifest.base_index, manifest.base_term))
+            return Status::Corruption;
         std::deque<RecordLocation> parsed;
         std::uint64_t expected_next = manifest.base_index + 1;
         bool active_has_records_value = false;
@@ -1064,6 +1066,7 @@ StatusOr<std::unique_ptr<SegmentedWal>> SegmentedWal::open(Options options) {
     }
     auto impl = std::make_unique<Impl>(std::move(options));
     const auto status = impl->initialize();
+    impl->options.verify_base = {};
     impl->options.verify_record = {};
     if (status != Status::Ok) {
         return StatusOr<std::unique_ptr<SegmentedWal>>(status);

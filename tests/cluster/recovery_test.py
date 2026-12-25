@@ -191,20 +191,92 @@ def fault(primary, base):
     verify(elected, "pending", rev)
 
 
+def wal_base(i):
+    data = (root / f"n{i}/raft_wal/MANIFEST").read_bytes()
+    return struct.unpack_from("<Q", data, 28 + struct.unpack_from("<I", data, 16)[0])[0]
+
+
+def await_compaction(i, boundary, *, minimum=False):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        assert nodes[i].poll() is None, f"node {i} exited during compaction"
+        base = wal_base(i)
+        if base == boundary or (minimum and base > boundary):
+            directory = root / f"n{i}/snapshots"
+            if (directory / "MANIFEST").is_file() and len(list(directory.glob("gen-*"))) == 1:
+                return
+        time.sleep(0.03)
+    raise RuntimeError(f"node {i} at WAL base {wal_base(i)}, expected {boundary}")
+
+
+def advance(primary, target):
+    while True:
+        index = revision(ok(primary, *put(f"batch-{target}-{time.monotonic_ns()}")))
+        if index >= target:
+            return index
+
+
+def snapshot_boundary(primary):
+    victim = next(i for i in nodes if i != primary)
+    advance(primary, 14)
+    for i in nodes:
+        await_compaction(i, 8)
+    trigger = root / str(victim)
+    if scenario == "snapshot_short":
+        advance(primary, 22)
+        kill(victim)
+    else:
+        trigger.touch()
+    advance(primary, 25)
+    await_compaction(primary, 20)
+    if scenario != "snapshot_short":
+        code = {"snapshot_before": 87, "snapshot_after": 88, "snapshot_error": 1}[scenario]
+        assert nodes[victim].wait(timeout=15) == code
+        nodes.pop(victim)
+        assert wal_base(victim) == (20 if scenario == "snapshot_after" else 8)
+        if trigger.exists():
+            trigger.unlink()
+    start(victim)
+    wait_tcp(ports[victim - 1], nodes, 30)
+    ok(primary, *put("resumed"))
+    await_record(victim, "resumed")
+    assert not list((root / f"n{victim}").glob("snapshots/gen-*/work"))
+    # Log replication can finish before the commit thread completes automatic cleanup.
+    # After a crash before WAL rename, the new snapshot covers the old WAL boundary.
+    if scenario == "snapshot_short":
+        await_compaction(victim, 20)
+    elif scenario == "snapshot_error":
+        await_compaction(victim, 20, minimum=True)
+    else:
+        await_compaction(victim, 8 if scenario == "snapshot_before" else 20)
+    # Compact and reopen again, including recovery from the previous WAL boundary.
+    advance(primary, 40)
+    await_compaction(victim, 32, minimum=True)
+    kill(victim)
+    start(victim)
+    wait_tcp(ports[victim - 1], nodes, 30)
+
+
 def snapshot_recovery(primary):
     lagging = next(i for i in nodes if i != primary)
     kill(lagging)
     pair = list(nodes)
     expected = revision(ok(primary, *put("snapshot-key")))
-    # Advance beyond the checked write on both donors before offline publication.
-    ok(primary, *put("barrier"))
-    ok(primary, "get", "barrier")
+    # The test binary snapshots every 12 entries and retains four. Observe two real
+    # WAL generations and the retirement of the first snapshot before restarting.
+    old = {i: segments(i)[0] for i in pair}
+    index = expected
+    while index < 25:
+        index = revision(ok(primary, *put(f"progress-{index}")))
+        if index == 13:
+            for i in pair:
+                await_compaction(i, 8)
     for i in pair:
-        await_record(i, "barrier")
+        await_compaction(i, 20)
+        assert not old[i].exists()
+        assert not contains(i, "snapshot-key")
     for i in pair:
         kill(i)
-        subprocess.run([server, "--config", config, "--node", str(i), "--checkpoint-only"],
-                       check=True, timeout=15)
     for i in pair:
         start(i)
     elected = leader()
@@ -237,6 +309,16 @@ def snapshot_recovery(primary):
     assert elected == lagging
     verify(elected, "snapshot-key", expected)
     verify(elected, "suffix", suffix)
+    # The installed working DB must survive the next ordinary snapshot and restart.
+    advance(elected, 39)
+    deadline = time.monotonic() + 15
+    while wal_base(elected) < 32 and time.monotonic() < deadline:
+        time.sleep(0.03)
+    assert wal_base(elected) >= 32
+    assert list(directory.glob("snapshots/gen-*/work/CURRENT"))
+    kill(elected)
+    start(elected)
+    verify(leader(), "snapshot-key", expected)
 
 
 def run():
@@ -248,6 +330,8 @@ def run():
         await_record(i, "base")
     if scenario in ("snapshot", "snapshot_crash"):
         snapshot_recovery(primary)
+    elif scenario.startswith("snapshot_"):
+        snapshot_boundary(primary)
     elif scenario == "followers":
         followers(primary)
     elif scenario == "conflict":

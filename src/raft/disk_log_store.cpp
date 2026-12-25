@@ -33,9 +33,9 @@ void DiskLogStore::require(bool valid) const {
     }
 }
 DiskLogStore::DiskLogStore(std::unique_ptr<SegmentedWal> wal, std::function<void()> on_failure,
-                           PrepareInstall prepare_install)
+                           PrepareInstall prepare_install, PrepareCompaction prepare_compaction)
     : on_failure_(std::move(on_failure)), prepare_install_(std::move(prepare_install)),
-      wal_(std::move(wal)) {
+      prepare_compaction_(std::move(prepare_compaction)), wal_(std::move(wal)) {
     require(wal_ != nullptr);
 }
 
@@ -182,6 +182,27 @@ bool DiskLogStore::compact(nuraft::ulong last) {
     if (last >= next_slot()) return false;
     require(wal_->compact(last) == Status::Ok);
     return true;
+}
+
+void DiskLogStore::compact_async(nuraft::ulong last,
+                                 const nuraft::async_result<bool>::handler_type& done) {
+    bool success = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (prepare_compaction_ && last && last < next_slot()) {
+            if (last >= start_index()) {
+                const auto status = prepare_compaction_(*wal_, last);
+                if (status != Status::StaleRequest) {
+                    require(status == Status::Ok && wal_->compact(last) == Status::Ok);
+                    success = true;
+                }
+            } else {
+                success = true;
+            }
+        }
+    }
+    nuraft::ptr<std::exception> error;
+    done(success, error);
 }
 
 bool DiskLogStore::flush() {

@@ -1,5 +1,6 @@
 #include "snapshot_store.h"
 #include "snapshot_install.h"
+#include "log_compaction.h"
 #include <rocksdb/write_batch.h>
 #include "snapshot_stream.h"
 
@@ -163,7 +164,47 @@ Result SnapshotStore::loadVerified(Manifest& m) const try {
     return Result(Status::Unavailable);
 }
 
-Status SnapshotStore::publish(const SnapshotBoundary& b) try {
+Status SnapshotStore::retire(const std::string& generation) const try {
+    if (!generationName(generation)) return Status::InvalidRequest;
+    const auto dir = fs::absolute(root_) / "snapshots";
+    Manifest current;
+    const auto status = readManifest(dir / "MANIFEST", current);
+    if (status != Status::Ok) return status;
+    if (current.generation() == generation) return Status::Conflict;
+    const auto path = dir / generation;
+    // 已安装的工作库还可能是恢复起点，常规回收不删除这类目录。
+    if (fs::exists(fs::symlink_status(path / "work"))) return Status::Ok;
+    if (!fs::is_directory(fs::symlink_status(path))) return Status::Corruption;
+    fs::remove_all(path);
+    return syncDir(dir) ? Status::Ok : Status::Unavailable;
+} catch (const fs::filesystem_error&) {
+    return Status::Unavailable;
+}
+
+Status SnapshotStore::collectOnStartup() const try {
+    const auto dir = fs::absolute(root_) / "snapshots";
+    Manifest current;
+    const auto status = readManifest(dir / "MANIFEST", current);
+    if (status != Status::Ok) return status;
+    // 即使上次在 rename 后退出，也须先将当前目录项持久化再清理旧代。
+    if (!syncDir(dir)) return Status::Unavailable;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+        const auto name = entry.path().filename().string();
+        if (name == current.generation() || !generationName(name) ||
+            !fs::is_directory(entry.symlink_status())) continue;
+        Manifest marker;
+        if (readManifest(entry.path() / "MANIFEST", marker) != Status::Ok ||
+            marker.generation() != name || marker.node() != node_ ||
+            marker.cluster() != cluster_ || marker.version() != 1) continue;
+        const auto removed = retire(name);
+        if (removed != Status::Ok) return removed;
+    }
+    return Status::Ok;
+} catch (const fs::filesystem_error&) {
+    return Status::Unavailable;
+}
+
+Status SnapshotStore::publish(const SnapshotBoundary& b, bool automatic) try {
     if (!validBoundary(b) || !node_ || cluster_.empty()) return Status::InvalidRequest;
     if (b.index != machine_.appliedIndex() || b.prefix != machine_.appliedPrefix())
         return Status::Conflict;
@@ -200,6 +241,8 @@ Status SnapshotStore::publish(const SnapshotBoundary& b) try {
     status = inventory(db, m, true);
     if (status != Status::Ok) return status;
     if (!syncDir(db) || !syncDir(gen) || !syncDir(dir)) return Status::Unavailable;
+    // 代内清单只标记自动生成的目录归属，唯一发布点仍是外层 MANIFEST。
+    if (automatic && commit(gen, m) != Status::Ok) return Status::Unavailable;
     return commit(dir, m);
 } catch (const fs::filesystem_error&) {
     return Status::Unavailable;
@@ -542,9 +585,11 @@ Status SnapshotInstall::recover(rocksdb::DB& meta, const RaftNodeOptions& o, Seg
     if (m.index() <= base || m.term() < term) return Status::Corruption;
     // 仅接受旧边界或本次安装已经切换的边界，不能用意图覆盖无关的日志代。
     if (wal.startIndex() - 1 != m.index()) {
-        const auto local = wal.termAt(base);
-        if (wal.startIndex() - 1 != base || local.status() != Status::Ok ||
-            local.value() != term) return Status::Corruption;
+        const Index actual = wal.startIndex() - 1;
+        const auto local = wal.termAt(actual);
+        if (actual < base || actual >= m.index() || local.status() != Status::Ok ||
+            loadLogBoundary(meta, actual, local.value()).status() != Status::Ok)
+            return Status::Corruption;
     }
     status = wal.installSnapshotBoundary(m.index(), m.term());
     if (status != Status::Ok) return status;
@@ -561,7 +606,8 @@ Status SnapshotInstall::finish(rocksdb::DB& meta, const RaftNodeOptions& o, cons
     rocksdb::WriteBatch batch;
     rocksdb::WriteOptions sync;
     sync.sync = true;
-    if (!batch.Put("config", m.config()).ok() ||
+    if (!batch.Delete("compact_base").ok() || !batch.Delete("compact_previous").ok() ||
+        !batch.Put("config", m.config()).ok() ||
         !batch.Put("installed", pending).ok() || !batch.Put("install", "none").ok() ||
         !meta.Write(sync, &batch).ok()) return Status::Unavailable;
     return Status::Ok;

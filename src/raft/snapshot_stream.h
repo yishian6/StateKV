@@ -26,6 +26,7 @@ public:
                 bool first, bool last);
     // 消耗已校验的接收目录。只生成候选代，不改变当前 MANIFEST 或运行库。
     StatusOr<v4::SnapshotManifest> stage(NodeId receiver);
+    const std::string& generation() const { return manifest_.generation(); }
     std::string verifiedPath() const { return ready_ ? db_ : std::string{}; }
 
 private:

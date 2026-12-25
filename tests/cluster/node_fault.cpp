@@ -34,6 +34,24 @@ bool syncError(int fd) {
 extern "C" {
 ssize_t __real_pwrite(int, const void*, size_t, off_t);
 int __real_fsync(int);
+int __real_rename(const char*, const char*);
+
+int __wrap_rename(const char* from, const char* to) {
+    // 仅命中新快照发布后、同一提交线程发起的 WAL 清单替换。
+    static thread_local bool armed = false;
+    const char* mode = std::getenv("SKV_FAULT");
+    const char* trigger = std::getenv("SKV_TRIGGER");
+    if (mode && trigger && std::strstr(to, "/snapshots/MANIFEST") &&
+        (::access(trigger, F_OK) == 0)) armed = true;
+    if (armed && mode && std::strstr(to, "/raft_wal/MANIFEST")) {
+        if (std::strcmp(mode, "snapshot_before") == 0) std::_Exit(87);
+        if (std::strcmp(mode, "snapshot_after") == 0) {
+            if (__real_rename(from, to)) std::_Exit(99);
+            std::_Exit(88);
+        }
+    }
+    return __real_rename(from, to);
+}
 int __real_fdatasync(int);
 
 ssize_t __wrap_pwrite(int fd, const void* data, size_t size, off_t offset) {
@@ -49,7 +67,8 @@ ssize_t __wrap_pwrite(int fd, const void* data, size_t size, off_t offset) {
 }
 
 int __wrap_fsync(int fd) {
-    if (hit(fd, "manifest", "/raft_wal/MANIFEST.tmp") || syncError(fd)) {
+    if (hit(fd, "snapshot_error", "/snapshots/manifest-") ||
+        hit(fd, "manifest", "/raft_wal/MANIFEST.tmp") || syncError(fd)) {
         errno = EIO;
         return -1;
     }

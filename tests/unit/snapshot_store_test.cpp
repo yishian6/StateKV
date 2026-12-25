@@ -130,6 +130,8 @@ TEST_F(SnapshotStreamTest, ConcurrentPublicationKeepsOldPeerContext) {
     SnapshotStore store(root.path(), "local", 2, *machine.value());
     auto next = SnapshotStream::sender(store);
     ASSERT_EQ(next.status(), Status::Ok);
+    const auto old_dir = fs::path(root.path()) / "snapshots" / sender->generation();
+    EXPECT_EQ(store.retire(next.value()->generation()), Status::Conflict);
     SnapshotSource source;
     source.publish(nuraft::cs_new<nuraft::snapshot>(4, 2, config), std::move(sender));
     void* peer = nullptr;
@@ -142,6 +144,8 @@ TEST_F(SnapshotStreamTest, ConcurrentPublicationKeepsOldPeerContext) {
     auto observed = source.latest()->get_last_log_idx();
     EXPECT_TRUE(observed == 4 || observed == 5);
     publish.join();
+    EXPECT_EQ(source.collect(store), Status::Ok);
+    EXPECT_TRUE(fs::exists(old_dir));
     EXPECT_EQ(source.latest()->get_last_log_idx(), 5U);
     for (Index id = 1; !last; ++id) {
         if (source.read(snapshot, peer, id, data, last) != 0) {
@@ -151,6 +155,8 @@ TEST_F(SnapshotStreamTest, ConcurrentPublicationKeepsOldPeerContext) {
     }
     SnapshotSource::release(peer);
     EXPECT_EQ(peer, nullptr);
+    EXPECT_EQ(source.collect(store), Status::Ok);
+    EXPECT_FALSE(fs::exists(old_dir));
     EXPECT_EQ(source.read(*source.latest(), peer, 0, data, last), 0);
     SnapshotSource::release(peer);
 }

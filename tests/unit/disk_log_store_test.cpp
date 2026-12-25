@@ -3,6 +3,7 @@
 #include <cstring>
 #include "support/temp_dir.h"
 #include "raft/disk_log_store.h"
+#include "raft/log_compaction.h"
 
 namespace {
 using statekv::DiskLogStore;
@@ -22,6 +23,64 @@ auto entry(unsigned term) {
     data->put(static_cast<nuraft::byte>(42));
     data->pos(0);
     return nuraft::cs_new<nuraft::log_entry>(term, data);
+}
+
+TEST(DiskLogStore, CompactionRequiresMatchingPrefixAndRestoresBothBoundaries) {
+    using namespace statekv;
+    test::TempDir root;
+    auto wal = openWal(root.path() + "/wal");
+    std::unique_ptr<rocksdb::DB> meta;
+    rocksdb::Options options;
+    options.create_if_missing = true;
+    ASSERT_TRUE(rocksdb::DB::Open(options, root.path() + "/meta", &meta).ok());
+    SnapshotBoundary saved;
+    for (Index i = 1; i <= 6; ++i) {
+        const std::string config = std::to_string(i);
+        ASSERT_EQ(wal->append({i, nuraft::conf, config}), Status::Ok);
+        ASSERT_TRUE(advanceBoundary(saved, i, i, nuraft::conf, config));
+    }
+    auto invalid = saved;
+    invalid.prefix[0] ^= 1;
+    EXPECT_EQ(prepareLogCompaction(*meta, *wal, 2, invalid), Status::Corruption);
+    EXPECT_EQ(prepareLogCompaction(*meta, *wal, 6, saved), Status::StaleRequest);
+    EXPECT_EQ(loadLogBoundary(*meta, 2, 2).status(), Status::Corruption);
+    ASSERT_EQ(prepareLogCompaction(*meta, *wal, 2, saved), Status::Ok);
+    ASSERT_EQ(wal->compact(2), Status::Ok);
+    ASSERT_EQ(prepareLogCompaction(*meta, *wal, 4, saved), Status::Ok);
+    EXPECT_EQ(loadLogBoundary(*meta, 2, 2).value().config, "2");
+    EXPECT_EQ(loadLogBoundary(*meta, 4, 4).value().config, "4");
+    EXPECT_EQ(loadLogBoundary(*meta, 4, 3).status(), Status::Corruption);
+    EXPECT_EQ(loadLogBoundary(*meta, 3, 3).status(), Status::Corruption);
+    EXPECT_EQ(wal->startIndex(), 3U);
+}
+
+TEST(DiskLogStore, NormalCompactionNeverInvokesInstallOrDropsUnapprovedLogs) {
+    using namespace statekv;
+    test::TempDir root;
+    int calls = 0;
+    DiskLogStore store(openWal(root.path()), {}, [](Index) {
+        ADD_FAILURE() << "regular cleanup invoked installation";
+        return StatusOr<Term>(Status::Unavailable);
+    }, [](const SegmentedWal&, Index index) {
+        return index == 2 ? Status::Ok : Status::StaleRequest;
+    });
+    auto record = entry(3);
+    for (int i = 0; i < 5; ++i) store.append(record);
+    auto compact = [&](Index index, bool expected) {
+        store.compact_async(index, [&](bool ok, nuraft::ptr<std::exception> error) {
+            ++calls;
+            EXPECT_EQ(ok, expected);
+            EXPECT_FALSE(error);
+            EXPECT_EQ(store.term_at(5), 3U);  // 完成回调必须在日志锁外运行。
+        });
+    };
+    compact(4, false);
+    compact(6, false);
+    EXPECT_EQ(store.start_index(), 1U);
+    compact(2, true);
+    compact(2, true);
+    EXPECT_EQ(store.start_index(), 3U);
+    EXPECT_EQ(calls, 4);
 }
 
 TEST(DiskLogStore, InstallRequiresDurableIntentBeforeChangingWal) {
