@@ -25,10 +25,15 @@
 #include <vector>
 
 #include <libnuraft/nuraft.hxx>
+#include <libnuraft/snapshot_sync_req.hxx>
+#include <optional>
 
 #include "command.pb.h"
 #include "disk_log_store.h"
 #include "snapshot_store.h"
+#include "snapshot_install.h"
+#include "snapshot_source.h"
+#include <filesystem>
 #include "proposal_queue.h"
 #include "statekv/kv/state_machine.h"
 
@@ -146,7 +151,7 @@ public:
         config_->get_servers().push_back(self_);
     }
 
-    bool open(const RaftNodeOptions& options) {
+    bool open(const RaftNodeOptions& options, bool recovery = false) {
         rocksdb::Options db_options;
         db_options.create_if_missing = options.fresh;
         db_options.error_if_exists = options.fresh;
@@ -166,7 +171,7 @@ public:
         }
         std::string saved, state, config, intent;
         if (!get("identity", saved) || saved != identity || !get("install", intent) ||
-            intent != "none" || !get("state", state) || !get("config", config) ||
+            (!recovery && intent != "none") || !get("state", state) || !get("config", config) ||
             state.size() != nuraft::srv_state().serialize()->size() ||
             config.empty() || config.size() > 1024 * 1024) return false;
         try {
@@ -214,6 +219,8 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         return state_;
     }
+
+    rocksdb::DB& metadata() { return *db_; }
 
     void attach(nuraft::ptr<nuraft::log_store> store) { log_store_ = std::move(store); }
 
@@ -276,11 +283,138 @@ bool decodeCommand(nuraft::buffer& data, std::string& command) {
     }
 }
 
+// NuRaft 3.0.0 在同一 process_req 调用栈内同步执行 ProcessReq 和 SaveSnapshot。
+// 只传递来源编号，不保留 req 指针。接收会话由 Raft 锁串行驱动，等待暂停期间冻结候选代。
+class OnlineInstall {
+public:
+    OnlineInstall(RaftNodeOptions options, KVStateMachine& machine,
+                  const std::shared_ptr<StateManager>& manager)
+        : progress(machine.appliedIndex()), options_(std::move(options)),
+          machine_(machine), manager_(manager) {}
+
+    // launcher 返回前网络可能已接入。只发布一次弱引用，避免与共识对象互相持有。
+    void attach(const nuraft::ptr<nuraft::raft_server>& raft) {
+        raft_ = raft;
+        attached_.store(true, std::memory_order_release);
+    }
+
+    nuraft::cb_func::ReturnCode event(nuraft::cb_func::Type type, nuraft::cb_func::Param* param) {
+        using Callback = nuraft::cb_func;
+        struct Source { int peer; Term term; };
+        static thread_local Source source{};
+        if (type == Callback::ProcessReq) {
+            const auto& req = *static_cast<nuraft::req_msg*>(param->ctx);
+            source = req.get_type() == nuraft::msg_type::install_snapshot_request
+                ? Source{req.get_src(), req.get_term()} : Source{};
+        }
+        if (type != Callback::SaveSnapshot) return Callback::Ok;
+        auto& req = *static_cast<nuraft::snapshot_sync_req*>(param->ctx);
+        const auto request = std::exchange(source, Source{});
+        if (!attached_.load(std::memory_order_acquire)) return Callback::ReturnNull;
+        const int peer = request.peer;
+        if (pending_ || peer <= 0 || NodeId(peer) == options_.node_id ||
+            std::none_of(options_.members.begin(), options_.members.end(),
+                         [peer](const auto& m) { return m.id == NodeId(peer); }))
+            return Callback::ReturnNull;
+        auto& snapshot = req.get_snapshot();
+        Index id = req.get_offset();
+        if (!id) {
+            KVStateMachine::Options source_options;
+            source_options.cluster_id = options_.cluster_id;
+            source_options.db_path = options_.data_dir;
+            source_options.node_id = peer;
+            receiver_ = std::make_unique<SnapshotStream>(source_options, progress.load());
+            peer_ = peer;
+            term_ = request.term;
+        }
+        if (!receiver_ || peer_ != peer || term_ != request.term) return Callback::ReturnNull;
+        const auto result = receiver_->save(snapshot, id, req.get_data(), !id, req.is_done());
+        if (result != Status::Ok) {
+            receiver_.reset();
+            if (result == Status::Unavailable) std::_Exit(EXIT_FAILURE);
+            return Callback::ReturnNull;
+        }
+        if (req.is_done()) {
+            auto staged = receiver_->stage(options_.node_id);
+            receiver_.reset();
+            if (staged.status() != Status::Ok) std::_Exit(EXIT_FAILURE);
+            pending_ = std::move(staged).value();
+        }
+        // SaveSnapshot 是库唯一允许拒绝该块的入口。随后默认 save_logical_snp_obj 保留此编号。
+        req.set_offset(id);
+        return Callback::Ok;
+    }
+
+    StatusOr<Term> prepare(Index index) {
+        using Result = StatusOr<Term>;
+        if (!pending_ || pending_->index() != index) return Result(Status::StaleRequest);
+        auto manager = manager_.lock();
+        auto raft = raft_.lock();
+        if (!manager || !raft) return Result(Status::Unavailable);
+        // NuRaft 暂停应用前会释放 Raft 锁，期间任期、目标提交位置都可能推进。
+        if (term_ != raft->get_term() || index <= raft->get_target_committed_log_idx()) {
+            pending_.reset();
+            return Result(Status::StaleRequest);
+        }
+        const auto status = SnapshotInstall::prepare(manager->metadata(), options_, *pending_,
+                                                     machine_.appliedIndex());
+        if (status == Status::StaleRequest) pending_.reset();
+        if (status != Status::Ok) return Result(status);
+        return Result(pending_->term());
+    }
+
+    StatusOr<std::unique_ptr<SnapshotStream>> activate(const nuraft::snapshot& s) {
+        using Result = StatusOr<std::unique_ptr<SnapshotStream>>;
+        auto manager = manager_.lock();
+        if (!manager || !pending_ || pending_->index() != s.get_last_log_idx() ||
+            pending_->term() != s.get_last_log_term()) return Result(Status::Corruption);
+        KVStateMachine::Options work;
+        work.cluster_id = options_.cluster_id;
+        work.node_id = options_.node_id;
+        work.db_path = options_.data_dir + "/snapshots/" + pending_->generation() + "/work";
+        KVStateMachine::Prefix prefix{};
+        std::memcpy(prefix.data(), pending_->prefix().data(), prefix.size());
+        auto status = machine_.activateCheckpoint(work, pending_->index(), prefix);
+        if (status != Status::Ok) return Result(status);
+        status = SnapshotInstall::finish(manager->metadata(), options_, *pending_);
+        if (status != Status::Ok) return Result(status);
+        progress.store(pending_->index());
+        pending_.reset();
+        return SnapshotStream::sender(SnapshotStore(options_.data_dir, options_.cluster_id,
+                                                     options_.node_id, machine_));
+    }
+
+    std::atomic<Index> progress;
+
+private:
+    RaftNodeOptions options_;
+    KVStateMachine& machine_;
+    std::weak_ptr<StateManager> manager_;
+    std::atomic<bool> attached_{false};
+    std::weak_ptr<nuraft::raft_server> raft_;
+    int peer_ = 0;
+    Term term_ = 0;
+    std::unique_ptr<SnapshotStream> receiver_;
+    std::optional<v4::SnapshotManifest> pending_;
+};
+
+#ifdef STATEKV_TEST_SMALL_SEGMENTS
+// 只在集群测试程序中限制 NuRaft 可读取的历史，保留磁盘原件用于核对。
+class SnapshotTestStore final : public DiskLogStore {
+public:
+    using DiskLogStore::DiskLogStore;
+    Index floor = 1;
+    nuraft::ulong start_index() const override {
+        return std::max<nuraft::ulong>(floor, DiskLogStore::start_index());
+    }
+};
+#endif
+
 class StateMachineBridge final : public nuraft::state_machine {
 public:
     StateMachineBridge(KVStateMachine& machine, std::atomic<bool>& fatal,
-                       nuraft::ptr<DiskLogStore> store)
-        : machine_(machine), fatal_(fatal), store_(std::move(store)) {}
+                       nuraft::ptr<DiskLogStore> store, std::shared_ptr<OnlineInstall> install)
+        : machine_(machine), fatal_(fatal), store_(std::move(store)), install_(std::move(install)) {}
 
     nuraft::ptr<nuraft::buffer> commit(const nuraft::ulong log_idx,
                                        nuraft::buffer& data) override {
@@ -298,6 +432,7 @@ public:
             fatal_.store(true, std::memory_order_release);
             return encodeApplyResult(ApplyResult{applied.status(), {}, 0, 0});
         }
+        install_->progress.store(log_idx);
         return encodeApplyResult(std::move(applied).value());
     }
 
@@ -312,15 +447,31 @@ public:
         if (machine_.advanceAppliedIndex(log_idx, store_->term_at(log_idx), payload) != Status::Ok) {
             fatal_.store(true, std::memory_order_release);
         }
+        if (!fatal_.load()) install_->progress.store(log_idx);
     }
 
-    bool apply_snapshot(nuraft::snapshot&) override { return false; }
-
-    nuraft::ptr<nuraft::snapshot> last_snapshot() override { return nullptr; }
-
-    nuraft::ulong last_commit_index() override {
-        return static_cast<nuraft::ulong>(machine_.appliedIndex());
+    bool apply_snapshot(nuraft::snapshot& s) override {
+        auto sender = install_->activate(s);
+        if (sender.status() != Status::Ok) return false;
+        setSnapshot(nuraft::cs_new<nuraft::snapshot>(s.get_last_log_idx(), s.get_last_log_term(),
+                                                     s.get_last_config()), std::move(sender).value());
+        return true;
     }
+
+    nuraft::ptr<nuraft::snapshot> last_snapshot() override { return source_.latest(); }
+
+    void setSnapshot(nuraft::ptr<nuraft::snapshot> snapshot, std::unique_ptr<SnapshotStream> stream) {
+        source_.publish(std::move(snapshot), std::move(stream));
+    }
+
+    int read_logical_snp_obj(nuraft::snapshot& s, void*& ctx, nuraft::ulong id,
+                             nuraft::ptr<nuraft::buffer>& out, bool& last) override {
+        return source_.read(s, ctx, id, out, last);
+    }
+
+    void free_user_snp_ctx(void*& ctx) override { SnapshotSource::release(ctx); }
+
+    nuraft::ulong last_commit_index() override { return install_->progress.load(); }
 
     void create_snapshot(nuraft::snapshot&,
                          nuraft::async_result<bool>::handler_type& when_done) override {
@@ -335,6 +486,8 @@ private:
     KVStateMachine& machine_;
     std::atomic<bool>& fatal_;
     nuraft::ptr<DiskLogStore> store_;
+    std::shared_ptr<OnlineInstall> install_;
+    SnapshotSource source_;
 };
 
 }  // namespace
@@ -416,6 +569,20 @@ struct RaftNode::Impl {
             return latest.status();
         }
         SnapshotBoundary applied;
+        const auto installed = SnapshotInstall::active(state_manager->metadata(), options);
+        if (installed.status() == Status::Ok) {
+            const auto& base = installed.value();
+            if (latest.status() != Status::Ok || latest.value().index < base.index() ||
+                base.index() > machine.appliedIndex()) return Status::Corruption;
+            applied = {base.index(), base.term(), base.config_index(), base.config(), {}};
+            std::memcpy(applied.prefix.data(), base.prefix().data(), applied.prefix.size());
+            if (latest.value().index == base.index() &&
+                (latest.value().term != base.term() || latest.value().prefix != applied.prefix ||
+                 latest.value().config_index != base.config_index() ||
+                 latest.value().config != base.config())) return Status::Corruption;
+        } else if (installed.status() != Status::NotFound) return installed.status();
+        const Index base_index = applied.index;
+        const Term base_term = applied.term;
         SegmentedWal::Options storage;
 #ifdef STATEKV_TEST_SMALL_SEGMENTS
         storage.segment_size = 1024;
@@ -457,24 +624,65 @@ struct RaftNode::Impl {
         storage.on_failure = fail_stop;
         auto opened = SegmentedWal::open(std::move(storage));
         if (opened.status() != Status::Ok) return opened.status();
-        log_store = nuraft::cs_new<DiskLogStore>(std::move(opened).value(), fail_stop);
-        if (log_store->start_index() != 1 || applied.index != machine.appliedIndex())
+        const auto boundary = opened.value()->termAt(base_index);
+        if (opened.value()->startIndex() != base_index + 1 || boundary.status() != Status::Ok ||
+            boundary.value() != base_term || applied.index != machine.appliedIndex() ||
+            applied.prefix != machine.appliedPrefix()) return Status::Corruption;
+        auto install = std::make_shared<OnlineInstall>(options, machine, state_manager);
+        DiskLogStore::PrepareInstall prepare = [install](Index index) {
+            return install->prepare(index);
+        };
+#ifdef STATEKV_TEST_SMALL_SEGMENTS
+        auto test_store = nuraft::cs_new<SnapshotTestStore>(std::move(opened).value(), fail_stop, prepare);
+        log_store = test_store;
+#else
+        log_store = nuraft::cs_new<DiskLogStore>(std::move(opened).value(), fail_stop, prepare);
+#endif
+        if (!options.fresh &&
+            log_store->last_entry()->get_term() > state_manager->read_state()->get_term())
             return Status::Corruption;
-        if (!options.fresh) {
-            // 保留完整 WAL 时，持久配置必须能在原始日志中找到同一条配置。
+        if (!options.fresh && (!base_index || state_manager->load_config()->get_log_idx() > base_index)) {
+            // 快照后的配置必须仍有逐字节一致的 WAL 条目。
             const auto config = state_manager->load_config();
             const auto entry = log_store->entry_at(config->get_log_idx());
             const auto bytes = config->serialize();
             if (!entry || entry->get_val_type() != nuraft::conf ||
                 entry->get_buf().size() != bytes->size() ||
-                std::memcmp(entry->get_buf().data_begin(), bytes->data_begin(), bytes->size()) != 0 ||
-                log_store->last_entry()->get_term() > state_manager->read_state()->get_term()) {
+                std::memcmp(entry->get_buf().data_begin(), bytes->data_begin(), bytes->size()) != 0) {
                 return Status::Corruption;
             }
         }
+        if (base_index && state_manager->load_config()->get_log_idx() <= base_index &&
+            state_manager->load_config()->get_log_idx() != installed.value().config_index())
+            return Status::Corruption;
         if (checkpoint_only) return snapshots.publish(applied);
         state_manager->attach(log_store);
-        state_machine = nuraft::cs_new<StateMachineBridge>(machine, fatal, log_store);
+        state_machine = nuraft::cs_new<StateMachineBridge>(machine, fatal, log_store, install);
+        bool expose = base_index != 0;
+#ifdef STATEKV_TEST_SMALL_SEGMENTS
+        if (!base_index && latest.status() == Status::Ok) {
+            test_store->floor = latest.value().index + 1;
+            expose = true;
+        }
+#endif
+        if (expose) {
+            const auto& saved = latest.value();
+            const auto local_config = state_manager->load_config();
+            const auto encoded = local_config->serialize();
+            constexpr auto header = sizeof(nuraft::ulong) * 2;
+            if (saved.config.size() != encoded->size() || saved.config.size() <= header ||
+                std::memcmp(saved.config.data() + header, encoded->data_begin() + header,
+                            encoded->size() - header) != 0 ||
+                saved.term > state_manager->read_state()->get_term()) return Status::Corruption;
+            auto original = nuraft::buffer::alloc(saved.config.size());
+            std::memcpy(original->data_begin(), saved.config.data(), saved.config.size());
+            auto snap_config = nuraft::cluster_config::deserialize(*original);
+            if (snap_config->get_log_idx() != saved.config_index) return Status::Corruption;
+            auto sender = SnapshotStream::sender(snapshots);
+            if (sender.status() != Status::Ok) return sender.status();
+            state_machine->setSnapshot(nuraft::cs_new<nuraft::snapshot>(
+                saved.index, saved.term, snap_config), std::move(sender).value());
+        }
         launcher = std::make_unique<nuraft::raft_launcher>();
 
         nuraft::asio_service::options asio_options;
@@ -485,6 +693,9 @@ struct RaftNode::Impl {
         params.snapshot_distance_ = 0;
         params.use_new_joiner_type_ = true;
         nuraft::raft_server::init_options init_options;
+        init_options.raft_callback_ = [install](auto type, auto* param) {
+            return install->event(type, param);
+        };
         init_options.skip_initial_election_timeout_ =
             options.fresh && options.node_id != options.bootstrap_node_id;
 
@@ -494,6 +705,7 @@ struct RaftNode::Impl {
         if (!raft) {
             return Status::Unavailable;
         }
+        install->attach(raft);
         proposals = std::make_shared<ProposalQueue>(options.service_options, options.request_timeout);
         worker = std::thread([this] { run(); });
         return Status::Ok;
@@ -676,6 +888,35 @@ struct RaftNode::Impl {
 };
 
 RaftNode::RaftNode(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+
+StatusOr<std::string> RaftNode::recoverStatePath(const RaftNodeOptions& options) {
+    using Path = StatusOr<std::string>;
+    const auto original = options.data_dir + "/state_db";
+    if (options.fresh) return Path(original);
+    StateManager manager(options.node_id, "", nullptr, {});
+    if (!manager.open(options, true)) return Path(Status::Corruption);
+    auto& meta = manager.metadata();
+    std::string intent;
+    if (!meta.Get(rocksdb::ReadOptions(), "install", &intent).ok()) return Path(Status::Corruption);
+    if (intent != "none") {
+        SegmentedWal::Options storage;
+        storage.directory = options.data_dir + "/raft_wal";
+        storage.node_id = options.node_id;
+        storage.cluster_id = options.cluster_id;
+        storage.protected_index = manager.load_config()->get_log_idx();
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(storage.directory + "/MANIFEST", ec))
+            return Path(Status::Corruption);
+        auto wal = SegmentedWal::open(std::move(storage));
+        if (wal.status() != Status::Ok) return Path(wal.status());
+        const auto status = SnapshotInstall::recover(meta, options, *wal.value());
+        if (status != Status::Ok) return Path(status);
+    }
+    auto active = SnapshotInstall::active(meta, options);
+    if (active.status() == Status::NotFound) return Path(original);
+    if (active.status() != Status::Ok) return Path(active.status());
+    return Path(options.data_dir + "/snapshots/" + active.value().generation() + "/work");
+}
 
 RaftNode::~RaftNode() {
     if (impl_) {

@@ -14,7 +14,7 @@
 
 namespace {
 using namespace statekv;
-enum class Operation { Append, Replace, Compact, Pack, PlainAppend };
+enum class Operation { Append, Replace, Compact, Install, Pack, PlainAppend };
 enum Exit { BeforePublish = 40, Published, Rejected, Finished, Unexpected };
 int remaining = 0;
 bool inject_error = false;
@@ -142,6 +142,7 @@ Status mutate(SegmentedWal& wal, Operation op) {
         case Operation::PlainAppend:
         case Operation::Append: return wal.append({1, 1, "7"});
         case Operation::Replace: return wal.writeAt(4, {2, 1, "4"});
+        case Operation::Install: return wal.installSnapshotBoundary(9, 3);
         case Operation::Compact: return wal.compact(3);
         case Operation::Pack: return wal.replaceSuffix(4, {{2, 1, "4"}, {2, 1, "5"}});
     }
@@ -200,6 +201,12 @@ void exercise(Operation op, bool error) {
         if (!error && op != Operation::Append) {
             ASSERT_EQ(changed, code == Published);
         }
+        if (changed && op == Operation::Install) {
+            ASSERT_EQ(wal.startIndex(), 10U);
+            ASSERT_EQ(wal.nextIndex(), 10U);
+            ASSERT_EQ(wal.termAt(9).value(), 3U);
+            continue;
+        }
         const Index end = op == Operation::Append ? 8 : op == Operation::Replace ? 5 :
                           op == Operation::Pack ? 6 : 7;
         ASSERT_EQ(wal.startIndex(), changed && op == Operation::Compact ? 4U : 1U);
@@ -217,7 +224,8 @@ void exercise(Operation op, bool error) {
 }
 
 TEST(WalFault, PublicationAndFailStop) {
-    for (auto op : {Operation::Append, Operation::Replace, Operation::Compact, Operation::Pack}) {
+    for (auto op : {Operation::Append, Operation::Replace, Operation::Compact,
+                    Operation::Install, Operation::Pack}) {
         SCOPED_TRACE(static_cast<int>(op));
         exercise(op, false);
         exercise(op, true);
@@ -226,7 +234,8 @@ TEST(WalFault, PublicationAndFailStop) {
 
 TEST(WalFault, LoseUnsyncedDataAndDirectoryEntries) {
     std::size_t checked = 0;
-    for (auto op : {Operation::Append, Operation::Replace, Operation::Compact, Operation::Pack,
+    for (auto op : {Operation::Append, Operation::Replace, Operation::Compact,
+                    Operation::Install, Operation::Pack,
                     Operation::PlainAppend}) {
         SCOPED_TRACE(static_cast<int>(op));
         test::TempDir live;
@@ -265,6 +274,12 @@ TEST(WalFault, LoseUnsyncedDataAndDirectoryEntries) {
             const auto& wal = *reboot.value();
             const bool changed = append ? cut.append_synced : cut.manifest_synced;
             saw_old |= !changed;
+            if (changed && op == Operation::Install) {
+                ASSERT_EQ(wal.startIndex(), 10U);
+                ASSERT_EQ(wal.nextIndex(), 10U);
+                ASSERT_EQ(wal.termAt(9).value(), 3U);
+                continue;
+            }
             const Index end = append ? 8 : op == Operation::Replace ? 5 :
                               op == Operation::Pack ? 6 : 7;
             ASSERT_EQ(wal.startIndex(), changed && op == Operation::Compact ? 4U : 1U);

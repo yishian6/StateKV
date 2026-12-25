@@ -15,9 +15,13 @@
 
 namespace statekv {
 
-class DiskLogStore final : public nuraft::log_store {
+class DiskLogStore : public nuraft::log_store {
 public:
-    explicit DiskLogStore(std::unique_ptr<SegmentedWal> wal, std::function<void()> on_failure = {});
+    // 安装模式下 compact 只接受已校验的快照。持日志锁调用，不得重入日志存储。
+    // 返回任期前必须同步持久化安装意图。返回 StaleRequest 表示尚未写意图且拒绝安装。
+    using PrepareInstall = std::function<StatusOr<Term>(Index)>;
+    explicit DiskLogStore(std::unique_ptr<SegmentedWal> wal, std::function<void()> on_failure = {},
+                          PrepareInstall prepare_install = {});
 
     nuraft::ulong next_slot() const override;
     nuraft::ulong start_index() const override;
@@ -37,6 +41,7 @@ public:
 private:
     void require(bool valid) const;
     std::function<void()> on_failure_;
+    PrepareInstall prepare_install_;
     WalEntry encode(const nuraft::ptr<nuraft::log_entry>& entry) const;
     nuraft::ptr<nuraft::log_entry> read(Index index) const;
     mutable std::mutex mutex_;

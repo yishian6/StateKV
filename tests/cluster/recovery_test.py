@@ -18,12 +18,13 @@ config = write_config(root, ports)
 nodes = {}
 
 
-def start(i):
+def start(i, wait=True):
     with (root / f"{i}.log").open("ab") as log:
         nodes[i] = subprocess.Popen(
             [server, "--config", config, "--node", str(i)], stdout=log, stderr=log,
             env=dict(os.environ, SKV_FAULT=scenario, SKV_TRIGGER=str(root / str(i))))
-    wait_tcp(ports[i + 2], nodes, 20)
+    if wait:
+        wait_tcp(ports[i + 2], nodes, 20)
 
 
 def kill(i):
@@ -190,6 +191,54 @@ def fault(primary, base):
     verify(elected, "pending", rev)
 
 
+def snapshot_recovery(primary):
+    lagging = next(i for i in nodes if i != primary)
+    kill(lagging)
+    pair = list(nodes)
+    expected = revision(ok(primary, *put("snapshot-key")))
+    # Advance beyond the checked write on both donors before offline publication.
+    ok(primary, *put("barrier"))
+    ok(primary, "get", "barrier")
+    for i in pair:
+        await_record(i, "barrier")
+    for i in pair:
+        kill(i)
+        subprocess.run([server, "--config", config, "--node", str(i), "--checkpoint-only"],
+                       check=True, timeout=15)
+    for i in pair:
+        start(i)
+    elected = leader()
+    suffix = revision(ok(elected, *put("suffix")))
+    if scenario == "snapshot_crash":
+        trigger = root / str(lagging)
+        trigger.touch()
+        start(lagging, wait=False)
+        assert nodes[lagging].wait(timeout=20) == 86
+        nodes.pop(lagging)
+        assert trigger.with_suffix(".hit").exists()
+        assert not (root / f"n{lagging}/snapshots/MANIFEST").exists()
+    start(lagging)
+    await_record(lagging, "suffix")
+    directory = root / f"n{lagging}"
+    assert (directory / "snapshots/MANIFEST").is_file()
+    assert list(directory.glob("snapshots/gen-*/work/CURRENT"))
+    assert not contains(lagging, "snapshot-key")
+    kill(lagging)
+    start(lagging)
+    wait_tcp(ports[lagging - 1], nodes, 30)
+    # Leave only the recovered follower up-to-date after the next leader fails.
+    other = next(i for i in pair if i != elected)
+    kill(other)
+    ok(elected, *put("after-restart"))
+    await_record(lagging, "after-restart")
+    kill(elected)
+    start(other)
+    elected = leader()
+    assert elected == lagging
+    verify(elected, "snapshot-key", expected)
+    verify(elected, "suffix", suffix)
+
+
 def run():
     for i in (2, 3, 1):
         start(i)
@@ -197,7 +246,9 @@ def run():
     base = revision(ok(primary, *put("base")))
     for i in nodes:
         await_record(i, "base")
-    if scenario == "followers":
+    if scenario in ("snapshot", "snapshot_crash"):
+        snapshot_recovery(primary)
+    elif scenario == "followers":
         followers(primary)
     elif scenario == "conflict":
         conflict(primary)

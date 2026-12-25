@@ -1,8 +1,12 @@
 #include "snapshot_store.h"
+#include "snapshot_install.h"
+#include <rocksdb/write_batch.h>
+#include "snapshot_stream.h"
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -130,12 +134,16 @@ Status commit(const fs::path& dir, const Manifest& manifest) {
 }
 }  // namespace
 
-Result SnapshotStore::loadLatest() const try {
+Result SnapshotStore::loadLatest() const {
+    Manifest m;
+    return loadVerified(m);
+}
+
+Result SnapshotStore::loadVerified(Manifest& m) const try {
     const auto dir = fs::absolute(root_) / "snapshots";
     const auto type = fs::symlink_status(dir);
     if (type.type() == fs::file_type::not_found) return Result(Status::NotFound);
     if (!fs::is_directory(type)) return Result(Status::Corruption);
-    Manifest m;
     auto status = readManifest(dir / "MANIFEST", m);
     if (status != Status::Ok) return Result(status);
     SnapshotBoundary b{m.index(), m.term(), m.config_index(), m.config(), {}};
@@ -195,6 +203,368 @@ Status SnapshotStore::publish(const SnapshotBoundary& b) try {
     return commit(dir, m);
 } catch (const fs::filesystem_error&) {
     return Status::Unavailable;
+}
+
+namespace {
+constexpr std::uint64_t kChunk = 64 * 1024;
+constexpr std::uint64_t kMaxTransfer = 64ULL << 30;
+
+bool matches(const nuraft::snapshot& s, const Manifest& m) {
+    const auto& config = s.get_last_config();
+    if (s.get_type() != nuraft::snapshot::logical_object || !config ||
+        s.get_last_log_idx() != m.index() || s.get_last_log_term() != m.term() ||
+        config->get_log_idx() != m.config_index()) return false;
+    const auto bytes = config->serialize();
+    return bytes && bytes->size() == m.config().size() &&
+           !std::memcmp(bytes->data_begin(), m.config().data(), bytes->size());
+}
+
+// 对象 0 是清单。后续块的文件号与偏移由清单唯一决定，CRC 同时绑定清单和对象号。
+std::uint32_t checksum(Index id, std::uint32_t tag, std::string_view payload) {
+    char key[8];
+    for (unsigned i = 0; i < 8; ++i) key[i] = static_cast<char>(id >> (8 * i));
+    return crc32cExtend(crc32cExtend(tag, {key, sizeof key}), payload);
+}
+
+struct Block {
+    fs::path path;
+    std::uint64_t offset;
+    std::size_t size;
+};
+
+Block locate(const Manifest& m, const std::vector<Index>& starts, Index id,
+             const std::string& db) {
+    const auto i = std::upper_bound(starts.begin(), starts.end(), id) - starts.begin() - 1;
+    const auto& f = m.files(static_cast<int>(i));
+    const auto offset = (id - starts[i]) * kChunk;
+    return {fs::path(db) / f.name(), offset, std::min(kChunk, f.size() - offset)};
+}
+
+Status readBlock(const Block& b, std::string& out) {
+    UniqueFd fd(::open(b.path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+    struct stat st{};
+    if (!fd || ::fstat(fd.get(), &st)) return Status::Unavailable;
+    if (!S_ISREG(st.st_mode)) return Status::Corruption;
+    out.resize(b.size);
+    for (std::size_t pos = 0; pos < b.size;) {
+        const auto n = ::pread(fd.get(), out.data() + pos, b.size - pos, b.offset + pos);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return Status::Unavailable;
+        pos += n;
+    }
+    return Status::Ok;
+}
+}  // namespace
+
+SnapshotStream::SnapshotStream(KVStateMachine::Options source, Index applied)
+    : source_(std::move(source)), applied_(applied) {}
+
+SnapshotStream::~SnapshotStream() {
+    if (!staging_.empty()) {
+        std::error_code ec;
+        fs::remove_all(staging_, ec);
+        if (ec) std::fprintf(stderr, "snapshot staging cleanup failed: %s\n", staging_.c_str());
+    }
+}
+
+Status SnapshotStream::layout() {
+    const auto& m = manifest_;
+    if (m.version() != 1 || !generationName(m.generation()) || !m.node() ||
+        m.cluster().empty() || !m.index() || !m.term() || !m.config_index() ||
+        m.config_index() > m.index() || m.config().empty() || m.config().size() > 1024 * 1024 ||
+        m.prefix().size() != KVStateMachine::Prefix{}.size() || !m.files_size() ||
+        std::size_t(m.files_size()) > kMaxFiles) return Status::Corruption;
+    Index first = 1;
+    std::uint64_t total = 0;
+    std::string prev;
+    for (const auto& file : m.files()) {
+        const auto& name = file.name();
+        if (name <= prev || name.size() > 255 || name.front() == '.' ||
+            name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
+                != std::string::npos || file.size() > kMaxTransfer - total)
+            return Status::Corruption;
+        prev = name;
+        starts_.push_back(first);
+        first += std::max<Index>(1, (file.size() + kChunk - 1) / kChunk);
+        total += file.size();
+    }
+    starts_.push_back(first);
+    tag_ = crc32c(header_);
+    return Status::Ok;
+}
+
+StatusOr<std::unique_ptr<SnapshotStream>> SnapshotStream::sender(const SnapshotStore& store) {
+    using Open = StatusOr<std::unique_ptr<SnapshotStream>>;
+    auto stream = std::make_unique<SnapshotStream>(KVStateMachine::Options{}, 0);
+    auto& m = stream->manifest_;
+    const auto verified = store.loadVerified(m);
+    if (verified.status() != Status::Ok) return Open(verified.status());
+    if (!m.SerializeToString(&stream->header_) || stream->layout() != Status::Ok)
+        return Open(Status::Corruption);
+    stream->db_ = (fs::path(store.root_) / "snapshots" / m.generation() / "db").string();
+    stream->sending_ = true;
+    return Open(std::move(stream));
+}
+
+Status SnapshotStream::read(const nuraft::snapshot& s, Index id,
+                            nuraft::ptr<nuraft::buffer>& data, bool& last) const {
+    if (!sending_ || id >= starts_.back() || !matches(s, manifest_)) return Status::InvalidRequest;
+    std::string payload;
+    if (!id) {
+        payload = header_;
+    } else {
+        auto status = readBlock(locate(manifest_, starts_, id, db_), payload);
+        if (status != Status::Ok) return status;
+    }
+    auto out = nuraft::buffer::alloc(payload.size() + 4);
+    const auto crc = checksum(id, id ? tag_ : 0, payload);
+    for (unsigned i = 0; i < 4; ++i) out->data_begin()[i] = crc >> (8 * i);
+    std::memcpy(out->data_begin() + 4, payload.data(), payload.size());
+    last = id + 1 == starts_.back();
+    data = std::move(out);
+    return Status::Ok;
+}
+
+Status SnapshotStream::save(const nuraft::snapshot& s, Index& id, const nuraft::buffer& data,
+                            bool first, bool last) {
+    if (sending_ || failed_) return Status::InvalidRequest;
+    failed_ = true;
+    ready_ = false;
+    const auto status = receive(s, id, data, first, last);
+    if (status != Status::Ok) return status;
+    if (id == next_) ++next_;
+    id = next_;
+    ready_ = next_ == starts_.back();
+    failed_ = false;
+    return Status::Ok;
+}
+
+Status SnapshotStream::receive(const nuraft::snapshot& s, Index id, const nuraft::buffer& data,
+                               bool first, bool last) try {
+    if (id > next_ || first != (id == 0) || data.size() < 4 ||
+        data.size() - 4 > (id ? kChunk : kMaxManifest - 4)) return Status::Corruption;
+    const auto* p = data.data_begin();
+    std::string_view payload(reinterpret_cast<const char*>(p + 4), data.size() - 4);
+    const auto crc = checksum(id, id ? tag_ : 0, payload);
+    for (unsigned i = 0; i < 4; ++i)
+        if (p[i] != static_cast<unsigned char>(crc >> (8 * i))) return Status::Corruption;
+
+    if (!id) {
+        if (last) return Status::Corruption;
+        if (next_) return payload == header_ && matches(s, manifest_) ? Status::Ok : Status::Corruption;
+        header_.assign(payload);
+        if (!manifest_.ParseFromString(header_) || layout() != Status::Ok ||
+            manifest_.cluster() != source_.cluster_id || manifest_.node() != source_.node_id ||
+            !matches(s, manifest_)) return Status::Corruption;
+        if (manifest_.index() <= applied_) return Status::StaleRequest;
+        if (source_.db_path.empty()) return Status::InvalidRequest;
+        auto tmp = (fs::absolute(source_.db_path) / "incoming-XXXXXX").string();
+        if (!::mkdtemp(tmp.data())) return Status::Unavailable;
+        staging_ = std::move(tmp);
+        db_ = staging_ + "/db";
+        return fs::create_directory(db_) ? Status::Ok : Status::Unavailable;
+    }
+    if (id >= starts_.back() || last != (id + 1 == starts_.back()) || !matches(s, manifest_))
+        return Status::Corruption;
+    const auto block = locate(manifest_, starts_, id, db_);
+    if (payload.size() != block.size) return Status::Corruption;
+    if (id < next_) {
+        std::string previous;
+        const auto status = readBlock(block, previous);
+        if (status != Status::Ok) return status;
+        return previous == payload ? Status::Ok : Status::Corruption;
+    }
+    UniqueFd fd(::open(block.path.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW |
+                      (block.offset ? 0 : O_CREAT | O_EXCL), 0600));
+    if (!fd) return Status::Unavailable;
+    for (std::size_t pos = 0; pos < block.size;) {
+        const auto n = ::pwrite(fd.get(), payload.data() + pos, block.size - pos, block.offset + pos);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return Status::Unavailable;
+        pos += n;
+    }
+    if (std::binary_search(starts_.begin(), starts_.end(), id + 1) && ::fsync(fd.get()))
+        return Status::Unavailable;
+    if (!last) return Status::Ok;
+    const auto status = inventory(db_, manifest_, false);
+    if (status != Status::Ok) return status;
+    KVStateMachine::Prefix prefix{};
+    std::memcpy(prefix.data(), manifest_.prefix().data(), prefix.size());
+    auto options = source_;
+    options.db_path = db_;
+    return KVStateMachine::verifyIncomingCheckpoint(options, manifest_.index(), prefix);
+} catch (const fs::filesystem_error&) {
+    return Status::Unavailable;
+}
+
+using Candidate = StatusOr<v4::SnapshotManifest>;
+
+Candidate SnapshotStream::stage(NodeId receiver) try {
+    if (!ready_ || !receiver || receiver == source_.node_id) return Candidate(Status::InvalidRequest);
+    ready_ = false;
+    failed_ = true;
+    const auto root = fs::absolute(source_.db_path);
+    const auto dir = root / "snapshots";
+    fs::create_directory(dir);
+    if (!fs::is_directory(fs::symlink_status(dir)) || !syncDir(root))
+        return Candidate(Status::Unavailable);
+    auto name = (dir / "gen-XXXXXX").string();
+    if (!::mkdtemp(name.data())) return Candidate(Status::Unavailable);
+    const fs::path gen(name);
+    const auto work = gen / "work";
+    const auto db = gen / "db";
+    auto status = inventory(db_, manifest_, false);
+    if (status != Status::Ok) return Candidate(status);
+    if (::rename(db_.c_str(), work.c_str())) return Candidate(Status::Unavailable);
+    KVStateMachine::Prefix prefix{};
+    std::memcpy(prefix.data(), manifest_.prefix().data(), prefix.size());
+    auto source = source_;
+    source.db_path = work.string();
+    status = KVStateMachine::rebindIncoming(source, receiver, manifest_.index(), prefix, db.string());
+    if (status != Status::Ok) return Candidate(status);
+    Manifest candidate = manifest_;
+    candidate.set_generation(gen.filename().string());
+    candidate.set_node(receiver);
+    candidate.clear_files();
+    status = inventory(db, candidate, true);
+    if (status != Status::Ok) return Candidate(status);
+    Manifest working;
+    status = inventory(work, working, true);
+    if (status != Status::Ok) return Candidate(status);
+    if (!syncDir(work) || !syncDir(db) || !syncDir(gen) || !syncDir(dir) || !syncDir(staging_))
+        return Candidate(Status::Unavailable);
+    return Candidate(std::move(candidate));
+} catch (const fs::filesystem_error&) {
+    return Candidate(Status::Unavailable);
+}
+
+namespace {
+bool getMeta(rocksdb::DB& meta, const char* key, std::string& value) {
+    return meta.Get(rocksdb::ReadOptions(), key, &value).ok();
+}
+
+// NuRaft 换主会重写配置。前两个 uint64 是当前及前一配置索引，其余内容必须逐字节相同。
+Status validateGeneration(rocksdb::DB& meta, const RaftNodeOptions& o, Manifest& m,
+                          bool check_work) try {
+    std::string identity, config, state;
+    const auto expected = "v1/" + std::to_string(o.node_id) + "/" + o.cluster_id;
+    if (!getMeta(meta, "identity", identity) || identity != expected ||
+        !getMeta(meta, "config", config) || config.size() != m.config().size() ||
+        !getMeta(meta, "state", state) || state.size() != nuraft::srv_state().serialize()->size() ||
+        m.version() != 1 || m.cluster() != o.cluster_id || m.node() != o.node_id ||
+        !generationName(m.generation()) || m.ByteSizeLong() > kMaxManifest - 4 ||
+        !validBoundary({m.index(), m.term(), m.config_index(), config, {}}) ||
+        m.prefix().size() != KVStateMachine::Prefix{}.size()) return Status::Corruption;
+    auto buf = nuraft::buffer::alloc(state.size());
+    std::memcpy(buf->data_begin(), state.data(), state.size());
+    if (nuraft::srv_state::deserialize(*buf)->get_term() < m.term()) return Status::Corruption;
+    constexpr auto header = sizeof(nuraft::ulong) * 2;
+    if (config.size() <= header ||
+        config.compare(header, std::string::npos, m.config(), header) != 0)
+        return Status::Corruption;
+    auto encoded = nuraft::buffer::alloc(config.size());
+    std::memcpy(encoded->data_begin(), config.data(), config.size());
+    const auto current = encoded->get_ulong();
+    std::memcpy(encoded->data_begin(), m.config().data(), config.size());
+    encoded->pos(0);
+    if (encoded->get_ulong() != m.config_index() || encoded->get_ulong() >= m.config_index() ||
+        (current == m.config_index() && config != m.config()) ||
+        (check_work ? current > m.config_index() : current < m.config_index()))
+        return Status::Corruption;
+    const auto dir = fs::absolute(o.data_dir) / "snapshots";
+    const auto gen = dir / m.generation();
+    if (!fs::is_directory(fs::symlink_status(dir)) ||
+        !fs::is_directory(fs::symlink_status(gen)) ||
+        !fs::is_directory(fs::symlink_status(gen / "work"))) return Status::Corruption;
+    auto status = inventory(gen / "db", m, false);
+    if (status != Status::Ok) return status;
+    KVStateMachine::Prefix prefix{};
+    std::memcpy(prefix.data(), m.prefix().data(), prefix.size());
+    KVStateMachine::Options opts;
+    opts.node_id = o.node_id;
+    opts.cluster_id = o.cluster_id;
+    opts.db_path = (gen / "db").string();
+    status = KVStateMachine::verifyIncomingCheckpoint(opts, m.index(), prefix);
+    if (status != Status::Ok || !check_work) return status;
+    opts.db_path = (gen / "work").string();
+    return KVStateMachine::verifyIncomingCheckpoint(opts, m.index(), prefix);
+} catch (const std::exception&) {
+    return Status::Unavailable;
+}
+}  // namespace
+
+Candidate SnapshotInstall::active(rocksdb::DB& meta, const RaftNodeOptions& o) {
+    std::string bytes;
+    const auto read = meta.Get(rocksdb::ReadOptions(), "installed", &bytes);
+    if (read.IsNotFound()) return Candidate(Status::NotFound);
+    if (!read.ok()) return Candidate(Status::Unavailable);
+    Manifest m;
+    if (bytes.size() > kMaxManifest - 4 || !m.ParseFromString(bytes))
+        return Candidate(Status::Corruption);
+    const auto status = validateGeneration(meta, o, m, false);
+    if (status != Status::Ok) return Candidate(status);
+    return Candidate(std::move(m));
+}
+
+Status SnapshotInstall::prepare(rocksdb::DB& meta, const RaftNodeOptions& o,
+                                const Manifest& candidate, Index applied) {
+    std::string pending;
+    if (!getMeta(meta, "install", pending) || pending != "none") return Status::Conflict;
+    if (candidate.index() <= applied) return Status::StaleRequest;
+    auto m = candidate;
+    const auto status = validateGeneration(meta, o, m, true);
+    if (status != Status::Ok) return status;
+    auto old = active(meta, o);
+    if (old.status() == Status::Ok) {
+        if (old.value().index() > applied || old.value().term() > m.term() ||
+            old.value().generation() == m.generation()) return Status::Conflict;
+    } else if (old.status() != Status::NotFound) return old.status();
+    std::string bytes;
+    if (!m.SerializeToString(&bytes)) return Status::Corruption;
+    rocksdb::WriteOptions sync;
+    sync.sync = true;
+    return meta.Put(sync, "install", bytes).ok() ? Status::Ok : Status::Unavailable;
+}
+
+Status SnapshotInstall::recover(rocksdb::DB& meta, const RaftNodeOptions& o, SegmentedWal& wal) {
+    std::string pending;
+    if (!getMeta(meta, "install", pending)) return Status::Corruption;
+    if (pending == "none") return Status::Ok;
+    Manifest m;
+    if (pending.size() > kMaxManifest - 4 || !m.ParseFromString(pending)) return Status::Corruption;
+    auto status = validateGeneration(meta, o, m, true);
+    if (status != Status::Ok) return status;
+    const auto previous = active(meta, o);
+    if (previous.status() != Status::Ok && previous.status() != Status::NotFound)
+        return previous.status();
+    const auto base = previous.status() == Status::Ok ? previous.value().index() : 0;
+    const auto term = previous.status() == Status::Ok ? previous.value().term() : 0;
+    if (m.index() <= base || m.term() < term) return Status::Corruption;
+    // 仅接受旧边界或本次安装已经切换的边界，不能用意图覆盖无关的日志代。
+    if (wal.startIndex() - 1 != m.index()) {
+        const auto local = wal.termAt(base);
+        if (wal.startIndex() - 1 != base || local.status() != Status::Ok ||
+            local.value() != term) return Status::Corruption;
+    }
+    status = wal.installSnapshotBoundary(m.index(), m.term());
+    if (status != Status::Ok) return status;
+    return finish(meta, o, m);
+}
+
+Status SnapshotInstall::finish(rocksdb::DB& meta, const RaftNodeOptions& o, const Manifest& m) {
+    std::string pending, encoded;
+    if (!getMeta(meta, "install", pending) || !m.SerializeToString(&encoded) ||
+        pending != encoded) return Status::Corruption;
+    const auto status = commit(fs::path(o.data_dir) / "snapshots", m);
+    if (status != Status::Ok) return status;
+    // 旧业务库始终保留。新路径与清除意图在同一批写入内生效。
+    rocksdb::WriteBatch batch;
+    rocksdb::WriteOptions sync;
+    sync.sync = true;
+    if (!batch.Put("config", m.config()).ok() ||
+        !batch.Put("installed", pending).ok() || !batch.Put("install", "none").ok() ||
+        !meta.Write(sync, &batch).ok()) return Status::Unavailable;
+    return Status::Ok;
 }
 
 }  // namespace statekv

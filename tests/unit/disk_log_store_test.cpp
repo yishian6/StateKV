@@ -24,6 +24,41 @@ auto entry(unsigned term) {
     return nuraft::cs_new<nuraft::log_entry>(term, data);
 }
 
+TEST(DiskLogStore, InstallRequiresDurableIntentBeforeChangingWal) {
+    using Result = statekv::StatusOr<statekv::Term>;
+    statekv::test::TempDir root;
+    bool failed = false;
+    {
+        DiskLogStore store(openWal(root.path()), [&] { failed = true; },
+                           [](statekv::Index index) {
+                               return Result(index == 1 ? statekv::Status::StaleRequest
+                                                        : statekv::Status::Unavailable);
+                           });
+        auto a = entry(1);
+        ASSERT_EQ(store.append(a), 1U);
+        EXPECT_FALSE(store.compact(1));
+        EXPECT_FALSE(failed);
+        EXPECT_THROW(store.compact(9), std::runtime_error);
+        EXPECT_TRUE(failed);
+    }
+    {
+        DiskLogStore store(openWal(root.path()), {}, [](statekv::Index index) {
+            EXPECT_EQ(index, 9U);
+            return Result(4);
+        });
+        ASSERT_EQ(store.term_at(1), 1U);
+        ASSERT_TRUE(store.compact(9));
+        EXPECT_EQ(store.start_index(), 10U);
+        EXPECT_EQ(store.next_slot(), 10U);
+        EXPECT_EQ(store.term_at(9), 0U);  // NuRaft 对已压缩索引的约定。
+        auto a = entry(5);
+        ASSERT_EQ(store.append(a), 10U);
+    }
+    auto wal = openWal(root.path());
+    EXPECT_EQ(wal->termAt(9).value(), 4U);
+    EXPECT_EQ(wal->termAt(10).value(), 5U);
+}
+
 TEST(DiskLogStore, PackRoundTripAndReplaceSuffix) {
     statekv::test::TempDir root;
     DiskLogStore source(openWal(root.path()+"/src"));

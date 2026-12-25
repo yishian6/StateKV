@@ -26,4 +26,12 @@ if(CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo)$")
         COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/snapshot_fault_test.py
                 $<TARGET_FILE:statekv_snapshot_fault_node>)
     set_tests_properties(statekv_snapshot_faults PROPERTIES TIMEOUT 120)
+    add_executable(statekv_install_fault_node install_fault_test.cpp)
+    target_include_directories(statekv_install_fault_node PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(statekv_install_fault_node PRIVATE statekv_raft statekv_wal NuRaft::static_lib)
+    target_link_options(statekv_install_fault_node PRIVATE -Wl,--wrap=rename)
+    add_test(NAME statekv_install_faults
+        COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/install_fault_test.py
+                $<TARGET_FILE:statekv_install_fault_node>)
+    set_tests_properties(statekv_install_faults PROPERTIES TIMEOUT 120)
 endif()

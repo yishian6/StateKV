@@ -32,8 +32,10 @@ void DiskLogStore::require(bool valid) const {
         throw std::runtime_error("invalid NuRaft disk log range or pack");
     }
 }
-DiskLogStore::DiskLogStore(std::unique_ptr<SegmentedWal> wal, std::function<void()> on_failure)
-    : on_failure_(std::move(on_failure)), wal_(std::move(wal)) {
+DiskLogStore::DiskLogStore(std::unique_ptr<SegmentedWal> wal, std::function<void()> on_failure,
+                           PrepareInstall prepare_install)
+    : on_failure_(std::move(on_failure)), prepare_install_(std::move(prepare_install)),
+      wal_(std::move(wal)) {
     require(wal_ != nullptr);
 }
 
@@ -169,6 +171,14 @@ void DiskLogStore::apply_pack(nuraft::ulong index, nuraft::buffer& pack) {
 
 bool DiskLogStore::compact(nuraft::ulong last) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (prepare_install_) {
+        if (!last || last >= kLast - 1 || last < start_index() - 1) return false;
+        const auto term = prepare_install_(last);
+        if (term.status() == Status::StaleRequest) return false;
+        require(term.status() == Status::Ok);
+        require(wal_->installSnapshotBoundary(last, term.value()) == Status::Ok);
+        return true;
+    }
     if (last >= next_slot()) return false;
     require(wal_->compact(last) == Status::Ok);
     return true;

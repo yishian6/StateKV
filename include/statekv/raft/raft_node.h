@@ -44,6 +44,8 @@ struct RaftNodeOptions {
  */
 class RaftNode final : public CommandService {
 public:
+    /// 持有节点目录锁、打开业务库之前完成未决安装并选择业务库路径。
+    static StatusOr<std::string> recoverStatePath(const RaftNodeOptions& options);
     static StatusOr<std::unique_ptr<RaftNode>> start(RaftNodeOptions options,
                                                      KVStateMachine& machine);
     /// 持有节点目录锁且尚未启动网络时，验证完整历史并发布本地副本。

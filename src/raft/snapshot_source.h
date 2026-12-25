@@ -1,0 +1,45 @@
+#pragma once
+
+#include <utility>
+#include "snapshot_stream.h"
+
+namespace statekv {
+
+// 一次原子发布同时替换快照描述和读取器。每个对端由 NuRaft 独占其 ctx，
+// 超时或传输结束时由 free_user_snp_ctx 调用 release。
+class SnapshotSource {
+    struct Published {
+        nuraft::ptr<nuraft::snapshot> snapshot;
+        std::unique_ptr<SnapshotStream> stream;
+    };
+    using Pin = std::shared_ptr<const Published>;
+    Pin published_;
+
+public:
+    void publish(nuraft::ptr<nuraft::snapshot> snapshot, std::unique_ptr<SnapshotStream> stream) {
+        Pin next = std::make_shared<Published>(Published{std::move(snapshot), std::move(stream)});
+        std::atomic_store(&published_, std::move(next));
+    }
+
+    nuraft::ptr<nuraft::snapshot> latest() const {
+        auto current = std::atomic_load(&published_);
+        return current ? current->snapshot : nullptr;
+    }
+
+    int read(nuraft::snapshot& s, void*& ctx, nuraft::ulong id,
+             nuraft::ptr<nuraft::buffer>& out, bool& last) const {
+        if (!ctx) {
+            auto current = std::atomic_load(&published_);
+            if (!current) return -1;
+            ctx = std::make_unique<Pin>(std::move(current)).release();
+        }
+        const auto& pinned = *static_cast<Pin*>(ctx);
+        return pinned->stream->read(s, id, out, last) == Status::Ok ? 0 : -1;
+    }
+
+    static void release(void*& ctx) {
+        std::unique_ptr<Pin> pin(static_cast<Pin*>(std::exchange(ctx, nullptr)));
+    }
+};
+
+}  // namespace statekv

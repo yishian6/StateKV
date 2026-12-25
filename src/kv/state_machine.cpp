@@ -385,8 +385,9 @@ Status KVStateMachine::createCheckpoint(Index expected, const std::string& path)
     return verifyCheckpoint(path, expected, prefix_);
 }
 
-Status KVStateMachine::verifyCheckpoint(const std::string& path, Index expected,
-                                        const Prefix& prefix) const {
+static Status verifyCopy(const std::string& path, Index expected,
+                         const KVStateMachine::Prefix& prefix, const std::string& identity,
+                         std::uint64_t limit, bool exact) {
     // 只读复核，避免正常打开流程在副本缺失时初始化空库。
     std::unique_ptr<rocksdb::DB> copy;
     const auto opened = rocksdb::DB::OpenForReadOnly(rocksdb::Options(), path, &copy);
@@ -399,12 +400,66 @@ Status KVStateMachine::verifyCheckpoint(const std::string& path, Index expected,
     if (!read.ok()) return checkpointFailure(read);
     Index index = 0;
     std::uint64_t clients = 0;
-    Prefix stored{};
-    if (!DecodeMeta(meta, index, clients, stored, identity_) || index != expected ||
-        stored != prefix || clients > client_count_ ||
-        (index == applied_index_ && clients != client_count_)) {
+    KVStateMachine::Prefix stored{};
+    if (!DecodeMeta(meta, index, clients, stored, identity) || index != expected ||
+        stored != prefix || clients > limit ||
+        (exact && clients != limit)) {
         return Status::Corruption;
     }
+    return Status::Ok;
+}
+
+Status KVStateMachine::verifyCheckpoint(const std::string& path, Index expected,
+                                        const Prefix& prefix) const {
+    return verifyCopy(path, expected, prefix, identity_, client_count_, expected == applied_index_);
+}
+
+Status KVStateMachine::verifyIncomingCheckpoint(const Options& source, Index expected,
+                                               const Prefix& prefix) {
+    if (!source.node_id || source.cluster_id.empty() || source.db_path.empty() || !expected)
+        return Status::InvalidRequest;
+    std::string identity;
+    AppendUint32(identity, source.node_id);
+    identity.append(source.cluster_id);
+    return verifyCopy(source.db_path, expected, prefix, identity, source.max_clients, false);
+}
+
+Status KVStateMachine::rebindIncoming(Options source, NodeId receiver, Index expected,
+                                      const Prefix& prefix, const std::string& checkpoint) {
+    if (!receiver || receiver == source.node_id) return Status::InvalidRequest;
+    auto status = verifyIncomingCheckpoint(source, expected, prefix);
+    if (status != Status::Ok) return status;
+    source.require_existing = true;
+    auto opened = open(source);
+    if (opened.status() != Status::Ok) return opened.status();
+    auto& copy = *opened.value();
+    if (copy.applied_index_ != expected || copy.prefix_ != prefix) return Status::Corruption;
+    std::string identity;
+    AppendUint32(identity, receiver);
+    identity.append(source.cluster_id);
+    rocksdb::WriteOptions sync;
+    sync.sync = true;
+    if (!copy.db_->Put(sync, MetaKey(),
+                       EncodeMeta(expected, copy.client_count_, prefix, identity)).ok())
+        return Status::Unavailable;
+    copy.identity_ = std::move(identity);
+    return copy.createCheckpoint(expected, checkpoint);
+}
+
+Status KVStateMachine::activateCheckpoint(Options options, Index expected, const Prefix& prefix) {
+    if (expected <= applied_index_) return Status::StaleRequest;
+    options.require_existing = true;
+    options.max_clients = max_clients_;
+    auto opened = open(std::move(options));
+    if (opened.status() != Status::Ok) return opened.status();
+    auto& copy = *opened.value();
+    if (copy.identity_ != identity_ || copy.applied_index_ != expected ||
+        copy.prefix_ != prefix || copy.client_count_ < client_count_ ||
+        copy.client_count_ > max_clients_) return Status::Corruption;
+    db_.swap(copy.db_);
+    applied_index_ = expected;
+    prefix_ = prefix;
+    client_count_ = copy.client_count_;
     return Status::Ok;
 }
 

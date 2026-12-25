@@ -68,6 +68,10 @@ public:
     /// 清理到 last_index（含）；保留 > last_index 的记录。
     Status compact(Index last_index);
 
+    /// 调用方须已校验快照、暂停应用并持久化安装意图。相同边界可重试。
+    /// 本地任期匹配时保留后缀，否则由快照建立空日志代。
+    Status installSnapshotBoundary(Index index, Term term);
+
     /// 确保活跃段已同步。
     Status flush();
 

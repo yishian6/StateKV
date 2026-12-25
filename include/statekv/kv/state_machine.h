@@ -110,8 +110,17 @@ public:
      */
     Status createCheckpoint(Index expected, const std::string& path);
 
+    /// 在独立接收目录只读核验来源身份，不访问运行中的状态机。
+    static Status verifyIncomingCheckpoint(const Options& source, Index expected,
+                                           const Prefix& prefix);
+    /// 仅处理已隔离的接收副本，重绑后为接收节点生成不可变 Checkpoint。
+    static Status rebindIncoming(Options source, NodeId receiver, Index expected,
+                                 const Prefix& prefix, const std::string& checkpoint);
     /// 只读检查本节点历史副本的身份、进度、前缀和 SST 完整性。
     Status verifyCheckpoint(const std::string& path, Index expected, const Prefix& prefix) const;
+
+    /// 仅在 NuRaft 暂停应用后切换到已重绑的工作库。保留本节点的执行选项。
+    Status activateCheckpoint(Options options, Index expected, const Prefix& prefix);
 
     /// 最近一次成功批次写入后的 applied_index。
     Index appliedIndex() const noexcept { return applied_index_; }

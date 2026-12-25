@@ -4,6 +4,8 @@
 
 namespace statekv {
 
+namespace v4 { class SnapshotManifest; }
+
 struct SnapshotBoundary {
     Index index = 0;
     Term term = 0;
@@ -24,6 +26,8 @@ public:
     StatusOr<SnapshotBoundary> loadLatest() const;
 
 private:
+    friend class SnapshotStream;
+    StatusOr<SnapshotBoundary> loadVerified(v4::SnapshotManifest& manifest) const;
     std::string root_;
     std::string cluster_;
     std::uint32_t node_;

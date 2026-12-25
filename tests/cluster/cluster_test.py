@@ -249,7 +249,9 @@ def run(server, cli, directory):
         invalid = subprocess.run(
             [server, "--config", str(wrong), "--node", str(leader)],
             capture_output=True, text=True, timeout=10)
-        assert invalid.returncode == 1 and "failed to open state_db" in invalid.stderr, invalid
+        # Recovery validates raft_meta identity before selecting the active business DB.
+        assert invalid.returncode == 1 and "failed to recover raft_meta" in invalid.stderr, invalid
+        assert "ready on" not in invalid.stdout, invalid
         root = directory / f"n{leader}"
         for name in ("raft_meta", "raft_wal", "state_db"):
             missing = root / name

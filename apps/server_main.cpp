@@ -93,17 +93,6 @@ int main(int argc, char** argv) {
         std::cerr << "incomplete node storage, refusing initialization\n";
         return 1;
     }
-    statekv::KVStateMachine::Options state_options;
-    state_options.db_path = state_db_path.string();
-    state_options.cluster_id = config.cluster_id;
-    state_options.node_id = node_id;
-    state_options.require_existing = !fresh;
-    auto opened = statekv::KVStateMachine::open(std::move(state_options));
-    if (opened.status() != statekv::Status::Ok) {
-        std::cerr << "failed to open state_db (check identity, format v3 and storage)\n";
-        return 1;
-    }
-    auto machine = std::move(opened).value();
     statekv::RaftNodeOptions raft_options;
     raft_options.fresh = fresh;
     raft_options.data_dir = root.string();
@@ -115,6 +104,22 @@ int main(int argc, char** argv) {
             statekv::RaftMember{member.id, member.host, member.raft_port});
     }
 
+    const auto selected = statekv::RaftNode::recoverStatePath(raft_options);
+    if (selected.status() != statekv::Status::Ok) {
+        std::cerr << "failed to recover raft_meta or snapshot installation\n";
+        return 1;
+    }
+    statekv::KVStateMachine::Options state_options;
+    state_options.db_path = selected.value();
+    state_options.cluster_id = config.cluster_id;
+    state_options.node_id = node_id;
+    state_options.require_existing = !fresh;
+    auto opened = statekv::KVStateMachine::open(std::move(state_options));
+    if (opened.status() != statekv::Status::Ok) {
+        std::cerr << "failed to open state_db (check identity, format v3 and storage)\n";
+        return 1;
+    }
+    auto machine = std::move(opened).value();
     if (checkpoint_only) {
         const auto result = statekv::RaftNode::checkpointOffline(std::move(raft_options), *machine);
         if (result != statekv::Status::Ok) {

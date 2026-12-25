@@ -53,7 +53,10 @@ int __wrap_fsync(int fd) {
         errno = EIO;
         return -1;
     }
-    return __real_fsync(fd);
+    const int result = __real_fsync(fd);
+    // WAL 已切换，快照正式清单尚未 rename。此时必须依靠安装意图前滚。
+    if (result == 0 && hit(fd, "snapshot_crash", "/snapshots/manifest-")) std::_Exit(86);
+    return result;
 }
 
 int __wrap_fdatasync(int fd) {
