@@ -9,9 +9,9 @@ import tempfile
 import time
 from pathlib import Path
 
-from cluster_test import free_ports, wait_tcp, write_config
+from cluster_test import drop_reply, free_ports, wait_tcp, write_config
 
-server, cli, scenario = sys.argv[1:]
+server, cli, scenario = sys.argv[1:4]
 root = Path(tempfile.mkdtemp(prefix="skv-" + scenario + "-"))
 ports = free_ports()
 config = write_config(root, ports)
@@ -209,9 +209,25 @@ def await_compaction(i, boundary, *, minimum=False):
     raise RuntimeError(f"node {i} at WAL base {wal_base(i)}, expected {boundary}")
 
 
-def advance(primary, target):
+def recovery_put(primary, key):
+    # A restarted peer can trigger an election. Retry the identical logical
+    # request once on the elected leader, never a new ID for an uncertain write.
+    args = put(key)
+    result = call(primary, *args)
+    if result.stdout.startswith(("KV_STATUS_NOT_LEADER ", "KV_STATUS_UNAVAILABLE ")):
+        primary = leader()
+        result = call(primary, *args)
+    assert result.returncode == 0 and result.stdout.startswith("KV_STATUS_OK "), result
+    return primary, revision(result.stdout)
+
+
+def advance(primary, target, *, after_restart=False):
     while True:
-        index = revision(ok(primary, *put(f"batch-{target}-{time.monotonic_ns()}")))
+        key = f"batch-{target}-{time.monotonic_ns()}"
+        if after_restart:
+            primary, index = recovery_put(primary, key)
+        else:
+            index = revision(ok(primary, *put(key)))
         if index >= target:
             return index
 
@@ -238,7 +254,7 @@ def snapshot_boundary(primary):
             trigger.unlink()
     start(victim)
     wait_tcp(ports[victim - 1], nodes, 30)
-    ok(primary, *put("resumed"))
+    primary, _ = recovery_put(primary, "resumed")
     await_record(victim, "resumed")
     assert not list((root / f"n{victim}").glob("snapshots/gen-*/work"))
     # Log replication can finish before the commit thread completes automatic cleanup.
@@ -250,7 +266,7 @@ def snapshot_boundary(primary):
     else:
         await_compaction(victim, 8 if scenario == "snapshot_before" else 20)
     # Compact and reopen again, including recovery from the previous WAL boundary.
-    advance(primary, 40)
+    advance(primary, 40, after_restart=True)
     await_compaction(victim, 32, minimum=True)
     kill(victim)
     start(victim)
@@ -321,6 +337,107 @@ def snapshot_recovery(primary):
     verify(leader(), "snapshot-key", expected)
 
 
+def restart_history(primary):
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import asdict, replace
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "history"))
+    from model import Attempt, check
+
+    history = []
+
+    def attempt(op, client="", request=0, value="", expected=0, drop=False):
+        args = ["--client-id", client, "--request-id", str(request)] if client else []
+        args.extend([op, "history"])
+        if op == "cas":
+            args.append(str(expected))
+        if op in ("put", "cas"):
+            args.append(value)
+        begin = time.monotonic_ns()
+        if drop:
+            drop_reply(cli, config, ports, primary, args)
+        else:
+            response = call(primary, *args)
+        event = Attempt(begin, time.monotonic_ns(), op, "history", client, request, value, expected)
+        if drop:
+            return event
+        match = re.fullmatch(r'KV_STATUS_(\w+)(?: value="(\w*)")? revision=(\d+)(?: leader_hint=\d+)?',
+                             response.stdout.strip())
+        assert match, response
+        return replace(event, status=match[1], result=match[2] or "", revision=int(match[3]))
+
+    def record(event):
+        history.append(event)
+        with (root / "history.jsonl").open("a") as log:
+            print(json.dumps(asdict(event)), file=log)
+        return event
+
+    def stop_all(crash):
+        for child in nodes.values():
+            if crash:
+                child.kill()
+            else:
+                child.terminate()
+        for node, child in nodes.items():
+            code = child.wait(timeout=15)
+            assert code == (-9 if crash else 0), (node, code, root / f"{node}.log")
+        nodes.clear()
+
+    def restart(order):
+        for i in order:
+            start(i, wait=False)
+        return leader()
+
+    lagging = next(i for i in nodes if i != primary)
+    kill(lagging)
+    first = record(attempt("put", "writer", 1, "A"))
+    advance(primary, 25)
+    for i in nodes:
+        await_compaction(i, 20)
+    start(lagging)
+    wait_tcp(ports[lagging - 1], nodes, 30)
+    primary, _ = recovery_put(primary, "barrier")
+    await_record(lagging, "barrier")
+    assert list((root / f"n{lagging}").glob("snapshots/gen-*/work/CURRENT"))
+    stop_all(False)
+    primary = restart((3, 1, 2))
+    record(attempt("get"))
+    record(attempt("put", "writer", 1, "A"))
+    assert check(history), history
+
+    # All contenders use the same version. Only the controller writes history.
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [pool.submit(attempt, "cas", f"race{i}", 1, f"B{i}", first.revision)
+                   for i in range(6)]
+        race = [record(f.result()) for f in futures]
+    winners = [e for e in race if e.status == "OK"]
+    assert len(winners) == 1 and check(history), race
+    change = ("cas", "writer", 2, "C", winners[0].revision)
+    record(attempt(*change, drop=True))
+    stop_all(True)
+    primary = restart((2, 1, 3))
+    record(attempt("get"))
+    record(attempt(*change))
+    record(attempt(*change))
+    loser = next(e for e in race if e.status == "CONFLICT")
+    record(attempt("cas", loser.client, 1, loser.value, loser.expected))
+    record(attempt("get"))
+    record(attempt("delete", "writer", 3))
+    record(attempt("get"))
+    record(attempt("cas", "writer", 4, "D", 0))
+    record(attempt("delete", "writer", 3))
+    record(attempt("put", "writer", 4, "E"))
+    record(attempt("get"))
+    assert check(history), history
+    # Let heartbeats propagate the final commit. The offline check below
+    # requires exact progress equality even if shutdown was slow.
+    time.sleep(1)
+    stop_all(False)
+    subprocess.run([sys.argv[4], *(root / f"n{i}" for i in (1, 2, 3))],
+                   check=True, timeout=15)
+
+
 def run():
     for i in (2, 3, 1):
         start(i)
@@ -328,6 +445,8 @@ def run():
     base = revision(ok(primary, *put("base")))
     for i in nodes:
         await_record(i, "base")
+    if scenario == "snapshot_restart_history":
+        return restart_history(primary)
     if scenario in ("snapshot", "snapshot_crash"):
         snapshot_recovery(primary)
     elif scenario.startswith("snapshot_"):
