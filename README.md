@@ -112,6 +112,10 @@ ctest --preset release -R '^statekv_restart_history$' --repeat until-fail:3 --ou
 
 ASan 测试节点对 brpc 1.18.0 的 bthread 键表池使用对象级 LSan 标记。该版本的 `Server::Join` 销毁池内容后有意保留池对象，避免仍在运行的 bthread 访问已释放内存。标记仅链接到 ASan 的 `statekv-recovery-node`，生产服务不受影响。
 
+## M4.6 同步三节点性能基线
+
+[压测构建、短跑与完整实验](tests/bench/README.md) 使用独立的 `kv_bench` 客户端。记录日志读和同步写吞吐、逻辑请求延迟、错误及资源占用。杀主测试逐笔核对已确认写，并在旧节点重新入群后比对三副本。压测目标默认关闭。
+
 ## V4 依赖与 M0 验证
 
 C++17 的 M0 验收程序位于 `tests/m0`，默认关闭。需要本地安装前缀 `third_party/install` 中的 brpc 1.18.0、RocksDB 10.6.2、NuRaft 3.0.0，以及 `third_party/NuRaft-3.0.0/examples` 源码。本机验证使用 Protobuf 3.6.1。自定义位置可设置 `STATEKV_DEPS` 和 `NURAFT_EXAMPLES`。
