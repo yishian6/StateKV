@@ -15,6 +15,8 @@ if(BUILD_TESTING)
     add_test(NAME statekv_bench_metrics COMMAND statekv_bench_metrics)
     if(TARGET kv_bench)
         find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
+        add_test(NAME statekv_bench_provenance COMMAND ${Python3_EXECUTABLE} -B
+            ${CMAKE_CURRENT_SOURCE_DIR}/provenance_test.py)
         add_test(NAME statekv_bench_failure COMMAND ${Python3_EXECUTABLE} -B
             ${CMAKE_CURRENT_SOURCE_DIR}/failure_test.py $<TARGET_FILE:kv_bench>)
         set_tests_properties(statekv_bench_failure PROPERTIES TIMEOUT 25)

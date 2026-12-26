@@ -6,6 +6,8 @@ import statistics
 from collections import defaultdict
 from pathlib import Path
 
+from provenance import check_round, stable_rounds
+
 
 def load(path):
     return json.loads(path.read_text())
@@ -67,9 +69,11 @@ def report(root):
     details = []
     prior = load(root/"resume.json")["confirmed"] if (root/"resume.json").exists() else 0
     require(prior + load(root/"prefill/summary.json")["completed_ok"] == (1500 if smoke else 100000), "prefill")
+    stable = stable_rounds(root)
     for run in sorted(root.iterdir()):
         if not run.is_dir() or run.name.count("-") != 2:
             continue
+        check_round(run, env.get("sha256"), stable)
         s = audit(run)
         key, _ = run.name.rsplit("-",1)
         if key == "fault-1":
@@ -80,7 +84,7 @@ def report(root):
             require(verified["completed_ok"] == int(ev["confirmed"]) == s["put_ok"]["count"], run)
             applied = [r.split("applied=")[1] for r in (run/"replicas.txt").read_text().splitlines()]
             require(len(applied)==3 and len(set(applied))==1, run)
-            faults.append(f'|{run.name}|{ev["baseline"]}|{delta("observed_us")}|{delta("write_us")}|'
+            faults.append(f'|{run.name}|{ev["victim"]}|{ev["baseline"]}|{delta("observed_us")}|{delta("write_us")}|'
                           f'{delta("stable_us")}|{s["failed"]}|{s["unknown"]}|{ev["confirmed"]}|{ev["lost"]}|{applied[0]}|')
         else:
             s["cpu"],s["rss"],s["written"] = resources(run,s,env["ticks"])
@@ -119,8 +123,8 @@ def report(root):
               "时间单位为毫秒，起点为控制进程发出 SIGKILL。观察到新主包含探测间隔，可能晚于首次写成功。"
               "稳定恢复取连续 5 秒每秒成功数达到故障前基准的 90% 且超时率低于 1% 的首个完整窗口起点。"
               "结果未知的写不计作已确认丢失。重启后对已确认写逐键读回值及版本，并离线比对三副本。", "",
-              "|轮次|故障前 QPS|观察新主|首次写成功|稳定恢复|失败|未知|核对数|丢失|最终索引|",
-              "|---|---|---|---|---|---|---|---|---|---|", *faults,
+              "|轮次|被杀节点|故障前 QPS|观察新主|首次写成功|稳定恢复|失败|未知|核对数|丢失|最终索引|",
+              "|---|---|---|---|---|---|---|---|---|---|---|", *faults,
               "", "## 每轮计数", "",
               "成功 QPS 按窗口内完成计。终态按窗口内发起计，含排空。因此两种口径的成功数可能不同。", "",
               "|轮次|发起|窗口成功|QPS|失败|终态超时|未知|重试|重定向|BUSY|RPC 超时|",

@@ -12,13 +12,10 @@ import sys
 import time
 from pathlib import Path
 
+from provenance import check_build, check_round, complete, fingerprint, stable_rounds
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'cluster'))
 from cluster_test import free_ports, wait_tcp, write_config
-
-
-def rows_of_progress(root):
-    with (root/"progress.csv").open() as f:
-        return list(csv.reader(f))
 
 
 def us():
@@ -41,7 +38,9 @@ class Cluster:
     def __init__(self, build, root, smoke, resume=False):
         self.build, self.root, self.smoke = build, root, smoke
         self.keys = 1500 if smoke else 100000
-        self.ports = free_ports()
+        self.hashes = read_json(root/"environment.json").get("sha256")
+        check_build(build, self.hashes)
+        self.stable = stable_rounds(root) if resume else set()
         self.live = root / "live"
         self.base = root / "baseline"
         if resume:
@@ -52,6 +51,7 @@ class Cluster:
             if self.live.exists() or len(self.ports) != 6:
                 raise RuntimeError("archive interrupted live directory first")
         else:
+            self.ports = free_ports()
             self.live.mkdir()
             self.config = write_config(self.live, self.ports)
         self.nodes = {}
@@ -139,6 +139,7 @@ class Cluster:
         if previous:
             # Only resume a stopped, failed prefill whose every client left a
             # known first unresolved ID. Never infer progress from WAL length.
+            check_build(self.build, read_json(previous/"environment.json").get("sha256"))
             cfg = read_json(previous/"prefill/config.json")
             prior = read_json(previous/"prefill/summary.json")
             if self.smoke or int(cfg["clients"]) != 16 or int(cfg["keys"]) != self.keys:
@@ -172,6 +173,7 @@ class Cluster:
         self.stop()
         subprocess.run([self.build/"tests/cluster/statekv-compare-replicas",
                         *(self.live/f"n{i}" for i in (1,2,3))], check=True)
+        check_build(self.build, self.hashes)
         shutil.copy(self.config, self.root/"cluster.textproto")
         self.live.rename(self.base)
         print("prefill complete", self.keys, flush=True)
@@ -201,6 +203,17 @@ class Cluster:
             except (FileNotFoundError, ProcessLookupError):
                 continue
 
+    def kill_primary(self, primary):
+        if not self.probe(primary).startswith("KV_STATUS_OK"):
+            raise RuntimeError("original leader no longer confirmed, discard fault round")
+        victim = self.nodes[primary]
+        killed = us()
+        victim.kill()
+        if victim.wait(timeout=5) != -9:
+            raise RuntimeError("failed to kill leader")
+        del self.nodes[primary]
+        return killed
+
     def monitor(self, proc, out, primary, fault):
         until = us() + 10000000
         while not (out/"clock").exists() or not (out/"clock").stat().st_size:
@@ -219,11 +232,7 @@ class Cluster:
                     self.sample(writer, stamp, proc)
                     next_sample += 1000000
                 if fault and not killed and stamp >= start + (2 if self.smoke else 60)*1000000:
-                    victim = self.nodes.pop(primary)
-                    killed = us()
-                    victim.kill()
-                    if victim.wait(timeout=5) != -9:
-                        raise RuntimeError("failed to kill leader")
+                    killed = self.kill_primary(primary)
                     elected = self.leader()
                     observed = us()
                 if stamp > start + 300000000:
@@ -258,18 +267,16 @@ class Cluster:
                     break
             with (out/"events.csv").open("w") as f:
                 w = csv.writer(f)
-                w.writerow(["kill_us","observed_us","write_us","stable_us","baseline","confirmed","lost"])
-                w.writerow([killed,observed,first,stable,baseline,len(acks),0])
+                w.writerow(["kill_us","observed_us","write_us","stable_us","baseline","confirmed","lost","victim"])
+                w.writerow([killed,observed,first,stable,baseline,len(acks),0,primary])
 
     def run(self, name, workload, clients):
-        if (self.root/name/"summary.json").exists():
-            checks = [row for row in rows_of_progress(self.root) if row[0] == name]
-            if len(checks) < 4 or len(set(checks[-1][2:])) != 1 or (
-                    workload == "fault" and not (self.root/name/"replicas.txt").exists()):
-                raise RuntimeError(f"archive interrupted {name} before continuing")
+        out = self.root/name
+        if out.exists():
+            check_round(out, self.hashes, self.stable)
             return
         print(time.strftime("%T"), name, flush=True)
-        out = self.root/name
+        check_build(self.build, self.hashes)
         self.log = self.root/(name+".log")
         primary = self.launch()
         fault = workload == "fault"
@@ -292,6 +299,8 @@ class Cluster:
         summary = read_json(out/"summary.json")
         if not summary["completed_ok"]:
             raise RuntimeError("empty run")
+        check_build(self.build, self.hashes)
+        complete(out, self.hashes)
         print("QPS", summary["qps"], "failed", summary["failed"], flush=True)
         shutil.rmtree(self.live)
 
@@ -311,7 +320,7 @@ def main():
         raise RuntimeError("requires existing formal baseline")
     build = opts.build.resolve()
     if not opts.continue_matrix:
-        save(root/"environment.json", dict(commit=info(["git","rev-parse","HEAD"]).strip(),
+        save(root/"environment.json", dict(sha256=fingerprint(build), commit=info(["git","rev-parse","HEAD"]).strip(),
             kernel=platform.release(), cpu=info(["lscpu"]), memory=Path("/proc/meminfo").read_text(),
             device=info(["lsblk","-do","NAME,ROTA,MODEL"]), fs=info(["findmnt","-no","SOURCE,FSTYPE","-T",root]),
             ticks=os.sysconf("SC_CLK_TCK"), topology="loopback shared disk", smoke=opts.smoke))
