@@ -5,7 +5,7 @@ target_include_directories(statekv_unit_tests PRIVATE ${PROJECT_SOURCE_DIR}/test
 add_test(NAME statekv_unit_tests COMMAND statekv_unit_tests)
 set_tests_properties(statekv_unit_tests PROPERTIES TIMEOUT 30)
 
-add_executable(statekv_raft_tests disk_log_store_test.cpp proposal_queue_test.cpp)
+add_executable(statekv_raft_tests snapshot_store_test.cpp disk_log_store_test.cpp proposal_queue_test.cpp)
 target_include_directories(statekv_raft_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(statekv_raft_tests PRIVATE GTest::gtest_main statekv_raft NuRaft::static_lib)
 add_test(NAME statekv_raft_tests COMMAND statekv_raft_tests)

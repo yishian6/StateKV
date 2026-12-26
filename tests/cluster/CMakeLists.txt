@@ -29,11 +29,32 @@ function(recovery_test scenario)
 endfunction()
 recovery_test(followers)
 recovery_test(conflict)
+recovery_test(snapshot)
+recovery_test(snapshot_short)
 if(CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo)$")
     target_sources(statekv-recovery-node PRIVATE node_fault.cpp)
     target_link_options(statekv-recovery-node PRIVATE
-        -Wl,--wrap=pwrite,--wrap=fsync,--wrap=fdatasync)
-    foreach(scenario enospc eio sync manifest crash meta state)
+        -Wl,--wrap=pwrite,--wrap=fsync,--wrap=fdatasync,--wrap=rename)
+    foreach(scenario snapshot_crash snapshot_before snapshot_after snapshot_error enospc eio sync manifest crash meta state)
         recovery_test(${scenario})
     endforeach()
+endif()
+
+add_test(NAME statekv_snapshot_restart
+    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/snapshot_test.py
+            $<TARGET_FILE:statekv-server> $<TARGET_FILE:statekv-cli>)
+set_tests_properties(statekv_snapshot_restart PROPERTIES TIMEOUT 180)
+
+add_executable(statekv-compare-replicas compare_replicas.cpp)
+target_link_libraries(statekv-compare-replicas PRIVATE statekv_proto RocksDB::rocksdb)
+add_test(NAME statekv_history_model COMMAND ${Python3_EXECUTABLE} -B
+    ${PROJECT_SOURCE_DIR}/tests/history/model_test.py)
+add_test(NAME statekv_restart_history COMMAND ${Python3_EXECUTABLE} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/recovery_test.py $<TARGET_FILE:statekv-recovery-node>
+    $<TARGET_FILE:statekv-cli> snapshot_restart_history $<TARGET_FILE:statekv-compare-replicas>)
+set_tests_properties(statekv_restart_history PROPERTIES TIMEOUT 150)
+
+if(CMAKE_CXX_FLAGS MATCHES "-fsanitize=address")
+    target_sources(statekv-recovery-node PRIVATE brpc_pool_lsan.cpp)
+    target_link_options(statekv-recovery-node PRIVATE -Wl,--wrap=bthread_keytable_pool_init)
 endif()

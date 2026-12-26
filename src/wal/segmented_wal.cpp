@@ -610,6 +610,8 @@ struct SegmentedWal::Impl {
             return Status::Corruption;
         }
 
+        if (options.verify_base && !options.verify_base(manifest.base_index, manifest.base_term))
+            return Status::Corruption;
         std::deque<RecordLocation> parsed;
         std::uint64_t expected_next = manifest.base_index + 1;
         bool active_has_records_value = false;
@@ -929,7 +931,7 @@ struct SegmentedWal::Impl {
         }
         std::string encoded;
         const Index index = nextIndexLocked();
-        if (!encodeRecord(entry, index, encoded)) {
+        if (index == std::numeric_limits<Index>::max() || !encodeRecord(entry, index, encoded)) {
             return failLocked(Status::InvalidRequest);
         }
         if (active_has_records &&
@@ -1064,6 +1066,7 @@ StatusOr<std::unique_ptr<SegmentedWal>> SegmentedWal::open(Options options) {
     }
     auto impl = std::make_unique<Impl>(std::move(options));
     const auto status = impl->initialize();
+    impl->options.verify_base = {};
     impl->options.verify_record = {};
     if (status != Status::Ok) {
         return StatusOr<std::unique_ptr<SegmentedWal>>(status);
@@ -1090,6 +1093,32 @@ Status SegmentedWal::replaceSuffix(Index index, const std::vector<WalEntry>& bat
 Status SegmentedWal::compact(Index last_index) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->compactLocked(last_index);
+}
+
+Status SegmentedWal::installSnapshotBoundary(Index index, Term term) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (impl_->failed) return Status::Unavailable;
+    if (!index || !term || index >= std::numeric_limits<Index>::max() - 1 ||
+        index < impl_->base_index || index < impl_->options.protected_index ||
+        term < impl_->base_term) {
+        return Status::InvalidRequest;
+    }
+    if (index == impl_->base_index) {
+        return term == impl_->base_term ? Status::Ok : Status::InvalidRequest;
+    }
+    // 已应用或已保存配置的任期构成下界，跨尾跳跃也不能倒退。
+    const Index protected_index = impl_->options.protected_index;
+    if (protected_index > impl_->base_index) {
+        if (protected_index >= impl_->nextIndexLocked()) return Status::InvalidRequest;
+        const auto offset = static_cast<std::size_t>(protected_index - impl_->startIndexLocked());
+        if (term < impl_->records[offset].term) return Status::InvalidRequest;
+    }
+    if (index < impl_->nextIndexLocked()) {
+        const auto offset = static_cast<std::size_t>(index - impl_->startIndexLocked());
+        if (impl_->records[offset].term == term) return impl_->compactLocked(index);
+        if (index == impl_->options.protected_index) return Status::InvalidRequest;
+    }
+    return impl_->rewriteGenerationLocked({}, index, term);
 }
 
 Status SegmentedWal::flush() {

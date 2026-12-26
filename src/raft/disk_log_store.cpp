@@ -32,8 +32,10 @@ void DiskLogStore::require(bool valid) const {
         throw std::runtime_error("invalid NuRaft disk log range or pack");
     }
 }
-DiskLogStore::DiskLogStore(std::unique_ptr<SegmentedWal> wal, std::function<void()> on_failure)
-    : on_failure_(std::move(on_failure)), wal_(std::move(wal)) {
+DiskLogStore::DiskLogStore(std::unique_ptr<SegmentedWal> wal, std::function<void()> on_failure,
+                           PrepareInstall prepare_install, PrepareCompaction prepare_compaction)
+    : on_failure_(std::move(on_failure)), prepare_install_(std::move(prepare_install)),
+      prepare_compaction_(std::move(prepare_compaction)), wal_(std::move(wal)) {
     require(wal_ != nullptr);
 }
 
@@ -169,9 +171,38 @@ void DiskLogStore::apply_pack(nuraft::ulong index, nuraft::buffer& pack) {
 
 bool DiskLogStore::compact(nuraft::ulong last) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (prepare_install_) {
+        if (!last || last >= kLast - 1 || last < start_index() - 1) return false;
+        const auto term = prepare_install_(last);
+        if (term.status() == Status::StaleRequest) return false;
+        require(term.status() == Status::Ok);
+        require(wal_->installSnapshotBoundary(last, term.value()) == Status::Ok);
+        return true;
+    }
     if (last >= next_slot()) return false;
     require(wal_->compact(last) == Status::Ok);
     return true;
+}
+
+void DiskLogStore::compact_async(nuraft::ulong last,
+                                 const nuraft::async_result<bool>::handler_type& done) {
+    bool success = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (prepare_compaction_ && last && last < next_slot()) {
+            if (last >= start_index()) {
+                const auto status = prepare_compaction_(*wal_, last);
+                if (status != Status::StaleRequest) {
+                    require(status == Status::Ok && wal_->compact(last) == Status::Ok);
+                    success = true;
+                }
+            } else {
+                success = true;
+            }
+        }
+    }
+    nuraft::ptr<std::exception> error;
+    done(success, error);
 }
 
 bool DiskLogStore::flush() {

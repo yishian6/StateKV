@@ -53,16 +53,48 @@ def wait_tcp(port, processes, timeout):
     raise RuntimeError(f"port {port} did not open in {timeout}s")
 
 
+def drop_reply(cli, config_path, ports, leader, args):
+    directory = config_path.parent
+    # A direct CLI call cannot reroute. Relay only client -> leader, then
+    # close both sockets at the first response byte without forwarding it.
+    with socket.socket() as proxy:
+        proxy.bind(("127.0.0.1", 0))
+        proxy.listen(1)
+        proxy.settimeout(5)
+        target = ports[leader - 1]
+        alternate = directory / "proxy.textproto"
+        alternate.write_text(config_path.read_text().replace(
+            f"client_port: {target} ", f"client_port: {proxy.getsockname()[1]} "))
+        with subprocess.Popen(
+            [cli, "--config", str(alternate), "--node", str(leader),
+             "--direct", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True,
+        ) as client:
+            incoming, _ = proxy.accept()
+            with incoming, socket.create_connection(("127.0.0.1", target), 5) as upstream:
+                while True:
+                    readable, _, _ = select.select([incoming, upstream], [], [], 5)
+                    if upstream in readable:
+                        assert upstream.recv(1), "leader closed without a response"
+                        break
+                    if incoming not in readable:
+                        raise RuntimeError("no response at proxy")
+                    data = incoming.recv(65536)
+                    assert data, "client closed before reply"
+                    upstream.sendall(data)
+            out, err = client.communicate(timeout=5)
+            assert client.returncode == 1 and not out and "request failed" in err, (out, err)
+
 def run(server, cli, directory):
     ports = free_ports()
     config_path = write_config(directory, ports)
     nodes = {}
 
-    def launch(node):
+    def launch(node, init=False):
         log_path = directory / f"node{node}.log"
         with log_path.open("ab") as log:
             return subprocess.Popen(
-                [server, "--config", str(config_path), "--node", str(node)],
+                [server, "--config", str(config_path), "--node", str(node)] + (["--init"] if init else []),
                 stdout=log,
                 stderr=subprocess.STDOUT,
             )
@@ -80,37 +112,6 @@ def run(server, cli, directory):
                 f"cli node {node} {args} failed ({result.returncode}): {result.stderr.strip()}"
             )
         return result.stdout.strip()
-
-    def drop_reply(leader, args):
-        # A direct CLI call cannot reroute. Relay only client -> leader, then
-        # close both sockets at the first response byte without forwarding it.
-        with socket.socket() as proxy:
-            proxy.bind(("127.0.0.1", 0))
-            proxy.listen(1)
-            proxy.settimeout(5)
-            target = ports[leader - 1]
-            alternate = directory / "proxy.textproto"
-            alternate.write_text(config_path.read_text().replace(
-                f"client_port: {target} ", f"client_port: {proxy.getsockname()[1]} "))
-            with subprocess.Popen(
-                [cli, "--config", str(alternate), "--node", str(leader),
-                 "--direct", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True,
-            ) as client:
-                incoming, _ = proxy.accept()
-                with incoming, socket.create_connection(("127.0.0.1", target), 5) as upstream:
-                    while True:
-                        readable, _, _ = select.select([incoming, upstream], [], [], 5)
-                        if upstream in readable:
-                            assert upstream.recv(1), "leader closed without a response"
-                            break
-                        if incoming not in readable:
-                            raise RuntimeError("no response at proxy")
-                        data = incoming.recv(65536)
-                        assert data, "client closed before reply"
-                        upstream.sendall(data)
-                out, err = client.communicate(timeout=5)
-                assert client.returncode == 1 and not out and "request failed" in err, (out, err)
 
     def status(output):
         return output.split()[0]
@@ -137,9 +138,9 @@ def run(server, cli, directory):
     try:
         # Start followers first so the bootstrap node can add them immediately.
         for node in (2, 3):
-            nodes[node] = launch(node)
+            nodes[node] = launch(node, init=True)
             wait_tcp(ports[node + 2], {node: nodes[node]}, 20)
-        nodes[1] = launch(1)
+        nodes[1] = launch(1, init=True)
 
         for node in (1, 2, 3):
             wait_tcp(ports[node - 1], nodes, 45)
@@ -236,7 +237,7 @@ def run(server, cli, directory):
 
         lost = ["--client-id", "lost", "--request-id", "1",
                 "cas", "uncertain", "0", "committed"]
-        drop_reply(leader, lost)
+        drop_reply(cli, config_path, ports, leader, lost)
 
         # Kill the leader and verify the surviving two nodes continue.
         victim = nodes.pop(leader)
@@ -249,7 +250,9 @@ def run(server, cli, directory):
         invalid = subprocess.run(
             [server, "--config", str(wrong), "--node", str(leader)],
             capture_output=True, text=True, timeout=10)
-        assert invalid.returncode == 1 and "failed to open state_db" in invalid.stderr, invalid
+        # Recovery validates raft_meta identity before selecting the active business DB.
+        assert invalid.returncode == 1 and "failed to recover raft_meta" in invalid.stderr, invalid
+        assert "ready on" not in invalid.stdout, invalid
         root = directory / f"n{leader}"
         for name in ("raft_meta", "raft_wal", "state_db"):
             missing = root / name

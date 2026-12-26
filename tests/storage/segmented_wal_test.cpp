@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -200,6 +201,68 @@ TEST(SegmentedWalTest, CompactDropsPrefixAndKeepsBoundary) {
         auto wal = OpenWal(directory, 180);
         EXPECT_EQ(wal->startIndex(), 11U);
         EXPECT_EQ(wal->nextIndex(), 11U);
+    }
+}
+
+TEST(SegmentedWalTest, SnapshotJumpPersistsTermAndIsIdempotent) {
+    TempDir root;
+    auto wal = OpenWal(root.path());
+    ASSERT_EQ(wal->append(MakeEntry(1, "old")), Status::Ok);
+    EXPECT_EQ(wal->installSnapshotBoundary(8, 0), Status::InvalidRequest);
+    EXPECT_EQ(wal->installSnapshotBoundary(std::numeric_limits<Index>::max(), 3),
+              Status::InvalidRequest);
+    ASSERT_EQ(wal->installSnapshotBoundary(8, 3), Status::Ok);
+    wal.reset();
+    wal = OpenWal(root.path());
+    EXPECT_EQ(wal->startIndex(), 9U);
+    EXPECT_EQ(wal->nextIndex(), 9U);
+    EXPECT_EQ(wal->termAt(8).value(), 3U);
+    ASSERT_EQ(wal->append(MakeEntry(4, "new")), Status::Ok);
+    EXPECT_EQ(wal->installSnapshotBoundary(7, 3), Status::InvalidRequest);
+    EXPECT_EQ(wal->installSnapshotBoundary(8, 4), Status::InvalidRequest);
+    EXPECT_EQ(wal->installSnapshotBoundary(10, 2), Status::InvalidRequest);
+    EXPECT_EQ(wal->installSnapshotBoundary(8, 3), Status::Ok);
+    EXPECT_EQ(wal->entryAt(9).value().payload, "new");
+}
+
+TEST(SegmentedWalTest, SnapshotCannotContradictProtectedPrefix) {
+    TempDir root;
+    {
+        auto wal = OpenWal(root.path());
+        ASSERT_EQ(wal->append(MakeEntry(1, "a")), Status::Ok);
+        ASSERT_EQ(wal->append(MakeEntry(3, "b")), Status::Ok);
+    }
+    SegmentedWal::Options options;
+    options.directory = root.path();
+    options.cluster_id = "cluster-a";
+    options.node_id = 1;
+    options.protected_index = 2;
+    auto opened = SegmentedWal::open(options);
+    ASSERT_EQ(opened.status(), Status::Ok);
+    auto& wal = *opened.value();
+    EXPECT_EQ(wal.installSnapshotBoundary(1, 1), Status::InvalidRequest);
+    EXPECT_EQ(wal.installSnapshotBoundary(2, 4), Status::InvalidRequest);
+    EXPECT_EQ(wal.installSnapshotBoundary(8, 2), Status::InvalidRequest);
+    EXPECT_EQ(wal.startIndex(), 1U);
+    EXPECT_EQ(wal.entryAt(2).value().payload, "b");
+    EXPECT_EQ(wal.installSnapshotBoundary(8, 3), Status::Ok);
+}
+
+TEST(SegmentedWalTest, SnapshotKeepsOnlyMatchingSuffix) {
+    for (bool match : {true, false}) {
+        TempDir root;
+        auto wal = OpenWal(root.path(), 110);
+        for (int i = 0; i < 6; ++i) {
+            ASSERT_EQ(wal->append(MakeEntry(2, "old")), Status::Ok);
+        }
+        const auto term = match ? 2U : 3U;
+        ASSERT_EQ(wal->installSnapshotBoundary(3, term), Status::Ok);
+        wal.reset();
+        wal = OpenWal(root.path(), 110);
+        EXPECT_EQ(wal->termAt(3).value(), term);
+        EXPECT_EQ(wal->startIndex(), 4U);
+        EXPECT_EQ(wal->nextIndex(), match ? 7U : 4U);
+        EXPECT_EQ(wal->entryAt(4).status(), match ? Status::Ok : Status::NotFound);
     }
 }
 

@@ -46,6 +46,8 @@ public:
         std::uint32_t node_id = 0;      ///< 写入 MANIFEST 并校验的节点标识。
         std::uint64_t segment_size = 64ULL * 1024ULL * 1024ULL;
         Index protected_index = 0;  ///< 已应用或已持久化配置覆盖的前缀不可截断。
+        // 在扫描和任何尾部修复前，按 MANIFEST 中的实际边界选择前缀证明。
+        std::function<bool(Index, Term)> verify_base;
         // 只在 open 扫描完整记录时调用，在任何尾部修复前检查受保护前缀。
         std::function<bool(Index, Term, std::uint16_t, const std::string&)> verify_record;
         std::function<void()> on_failure;  ///< 运行时 I/O 或完整性失败回调。
@@ -67,6 +69,10 @@ public:
 
     /// 清理到 last_index（含）；保留 > last_index 的记录。
     Status compact(Index last_index);
+
+    /// 调用方须已校验快照、暂停应用并持久化安装意图。相同边界可重试。
+    /// 本地任期匹配时保留后缀，否则由快照建立空日志代。
+    Status installSnapshotBoundary(Index index, Term term);
 
     /// 确保活跃段已同步。
     Status flush();

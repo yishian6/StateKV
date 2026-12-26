@@ -100,6 +100,28 @@ public:
      */
     Status advanceAppliedIndex(Index index, Term term = 0, std::string_view config = {});
 
+    /**
+     * @brief 在非零且等于当前已应用索引的边界生成并校验本地副本。
+     * @param path 调用方独占的全新绝对路径，父目录须已存在。
+     * @note 由状态机所有者与 apply、advanceAppliedIndex 串行调用。该操作同步刷盘，
+     *       不发布快照、不推进进度。失败后不得使用残留目录。
+     * @return InvalidRequest 表示参数非法，Conflict 表示进度不符，
+     *         Unavailable 表示存储操作失败，Corruption 表示副本校验失败。
+     */
+    Status createCheckpoint(Index expected, const std::string& path);
+
+    /// 在独立接收目录只读核验来源身份，不访问运行中的状态机。
+    static Status verifyIncomingCheckpoint(const Options& source, Index expected,
+                                           const Prefix& prefix);
+    /// 仅处理已隔离的接收副本，重绑后为接收节点生成不可变 Checkpoint。
+    static Status rebindIncoming(Options source, NodeId receiver, Index expected,
+                                 const Prefix& prefix, const std::string& checkpoint);
+    /// 只读检查本节点历史副本的身份、进度、前缀和 SST 完整性。
+    Status verifyCheckpoint(const std::string& path, Index expected, const Prefix& prefix) const;
+
+    /// 仅在 NuRaft 暂停应用后切换到已重绑的工作库。保留本节点的执行选项。
+    Status activateCheckpoint(Options options, Index expected, const Prefix& prefix);
+
     /// 最近一次成功批次写入后的 applied_index。
     Index appliedIndex() const noexcept { return applied_index_; }
 
