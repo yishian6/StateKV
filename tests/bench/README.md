@@ -46,3 +46,25 @@ build/release/tests/bench/kv_bench \
   --warmup-sec=30 --duration-sec=120 --deadline-ms=2000 \
   --max-retries=2 --output=build/b2-single
 ```
+
+## 独立 WAL 组提交实验
+
+`wal_bench` 只依赖自研 WAL 和基准统计库。适用于 Release 或 RelWithDebInfo。生产节点仍调用单条同步追加。以下命令在仓库根目录执行，输出目录必须尚不存在。
+
+```bash
+export PYTHONPATH="$PWD/.tools" PATH="$PWD/.tools/bin:$PATH"
+cmake --preset release -DSTATEKV_BUILD_BENCH=ON
+cmake --build --preset release --target wal_bench statekv_wal_tests statekv_wal_fault_tests -j2
+ctest --preset release -R '^statekv_wal' --output-on-failure --no-tests=error
+out=$(mktemp -d build/wal-bench-XXXXXX)
+for i in 1 2 3; do
+  build/release/tests/bench/wal_bench "$out/run-$i" 1024 > "$out/$i.csv" || break
+done
+```
+
+每轮以相同顺序写入三份独立 WAL，载荷 256 B，单生产者保持最多 32 个未完成请求。唯一变量为每批条数上限 1、8、32。三组共用相同队列，1 条组立即封批。每组结束后重新打开并核对日志条数和所有载荷，退出码为零才采信结果。
+
+- `syncs` 通过链接器包装计数实际成功的 fdatasync，保留真实刷盘。其耗时不包含段切换时额外的 fsync。吞吐分母含提交和等待，不含建库、关闭及重开校验。
+- `observed_*` 是从提交到生产者按序取回结果的耗时，包含排队、凑批、IO 和调度。单位为微秒。不能直接当作单次刷盘耗时或集群 RPC 延迟。
+- `GroupCommitWriter` 独占一个 WAL，等待队列最多 128 条、载荷合计 1 MiB。单批最多 32 条、载荷合计 256 KiB。200 微秒从最早请求入队起算，只约束主动凑批，低负载无需下一条请求唤醒。关闭时停止接入并排空。
+- 同段记录共享数据同步，封口前先同步旧段。每条记录仍有独立索引和 CRC。跨段失败后可能恢复出完整前缀，失败批次不会返回成功索引。不要将本实验视作 NuRaft 复制或多数派确认的证明。

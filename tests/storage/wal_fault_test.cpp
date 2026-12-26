@@ -11,11 +11,19 @@
 #include <gtest/gtest.h>
 #include "support/temp_dir.h"
 #include "wal/segmented_wal.h"
+#include "wal/group_commit.h"
 
 namespace {
 using namespace statekv;
-enum class Operation { Append, Replace, Compact, Install, Pack, PlainAppend };
+enum class Operation { Append, Replace, Compact, Install, Pack, Batch, PlainAppend };
 enum Exit { BeforePublish = 40, Published, Rejected, Finished, Unexpected };
+thread_local int pwrite_count = 0;
+thread_local int sync_count = 0;
+struct SyncGate {
+    std::promise<void> entered;
+    std::promise<void> release;
+};
+SyncGate* gate = nullptr;  // 仅在写线程创建前设置，join 后清除。
 int remaining = 0;
 bool inject_error = false;
 bool published = false;
@@ -115,6 +123,7 @@ int __real_fdatasync(int);
 int __real_rename(const char*, const char*);
 int __real_unlink(const char*);
 ssize_t __wrap_pwrite(int fd, const void* p, size_t n, off_t off) {
+    ++pwrite_count;
     return intercept([&] { return __real_pwrite(fd, p, n, off); }, ENOSPC);
 }
 ssize_t __wrap_write(int fd, const void* p, size_t n) {
@@ -124,6 +133,13 @@ int __wrap_fsync(int fd) {
     return intercept([&] { return __real_fsync(fd); }, EIO, false, fd);
 }
 int __wrap_fdatasync(int fd) {
+    ++sync_count;
+    if (gate) {
+        gate->entered.set_value();
+        gate->release.get_future().wait();
+        errno = EIO;
+        return -1;
+    }
     return intercept([&] { return __real_fdatasync(fd); }, EIO, false, fd, true);
 }
 int __wrap_rename(const char* from, const char* to) {
@@ -139,6 +155,8 @@ using namespace statekv;
 
 Status mutate(SegmentedWal& wal, Operation op) {
     switch (op) {
+        case Operation::Batch:
+            return wal.appendBatch({{1, 1, "7"}, {1, 1, "8"}, {1, 1, "9"}}).status();
         case Operation::PlainAppend:
         case Operation::Append: return wal.append({1, 1, "7"});
         case Operation::Replace: return wal.writeAt(4, {2, 1, "4"});
@@ -198,7 +216,7 @@ void exercise(Operation op, bool error) {
         ASSERT_EQ(opened.status(), Status::Ok);
         const auto& wal = *opened.value();
         const bool changed = wal.startIndex() != 1 || wal.nextIndex() != 7;
-        if (!error && op != Operation::Append) {
+        if (!error && op != Operation::Append && op != Operation::Batch) {
             ASSERT_EQ(changed, code == Published);
         }
         if (changed && op == Operation::Install) {
@@ -210,7 +228,11 @@ void exercise(Operation op, bool error) {
         const Index end = op == Operation::Append ? 8 : op == Operation::Replace ? 5 :
                           op == Operation::Pack ? 6 : 7;
         ASSERT_EQ(wal.startIndex(), changed && op == Operation::Compact ? 4U : 1U);
-        ASSERT_EQ(wal.nextIndex(), changed ? end : 7U);
+        if (op == Operation::Batch) {
+            ASSERT_TRUE(wal.nextIndex() == 7 || wal.nextIndex() == 9 || wal.nextIndex() == 10);
+        } else {
+            ASSERT_EQ(wal.nextIndex(), changed ? end : 7U);
+        }
         for (Index i = wal.startIndex(); i < wal.nextIndex(); ++i) {
             const auto entry = wal.entryAt(i);
             ASSERT_EQ(entry.status(), Status::Ok);
@@ -225,7 +247,7 @@ void exercise(Operation op, bool error) {
 
 TEST(WalFault, PublicationAndFailStop) {
     for (auto op : {Operation::Append, Operation::Replace, Operation::Compact,
-                    Operation::Install, Operation::Pack}) {
+                    Operation::Install, Operation::Pack, Operation::Batch}) {
         SCOPED_TRACE(static_cast<int>(op));
         exercise(op, false);
         exercise(op, true);
@@ -235,7 +257,7 @@ TEST(WalFault, PublicationAndFailStop) {
 TEST(WalFault, LoseUnsyncedDataAndDirectoryEntries) {
     std::size_t checked = 0;
     for (auto op : {Operation::Append, Operation::Replace, Operation::Compact,
-                    Operation::Install, Operation::Pack,
+                    Operation::Install, Operation::Pack, Operation::Batch,
                     Operation::PlainAppend}) {
         SCOPED_TRACE(static_cast<int>(op));
         test::TempDir live;
@@ -254,7 +276,8 @@ TEST(WalFault, LoseUnsyncedDataAndDirectoryEntries) {
             Observe trace(disk);
             ASSERT_EQ(mutate(*opened.value(), op), Status::Ok);
         }
-        const bool append = op == Operation::Append || op == Operation::PlainAppend;
+        const bool append = op == Operation::Append || op == Operation::PlainAppend ||
+                            op == Operation::Batch;
         ASSERT_FALSE(disk.cuts.empty());
         ASSERT_EQ(disk.cuts.back().manifest_synced, op != Operation::PlainAppend);
         ASSERT_EQ(disk.cuts.back().append_synced, append);
@@ -283,7 +306,13 @@ TEST(WalFault, LoseUnsyncedDataAndDirectoryEntries) {
             const Index end = append ? 8 : op == Operation::Replace ? 5 :
                               op == Operation::Pack ? 6 : 7;
             ASSERT_EQ(wal.startIndex(), changed && op == Operation::Compact ? 4U : 1U);
-            ASSERT_EQ(wal.nextIndex(), changed ? end : 7U);
+            if (op == Operation::Batch) {
+                if (!cut.append_synced) ASSERT_EQ(wal.nextIndex(), 7U);
+                else ASSERT_TRUE(wal.nextIndex() == 9 || wal.nextIndex() == 10);
+                if (&cut == &disk.cuts.back()) { ASSERT_EQ(wal.nextIndex(), 10U); }
+            } else {
+                ASSERT_EQ(wal.nextIndex(), changed ? end : 7U);
+            }
             for (Index i = wal.startIndex(); i < wal.nextIndex(); ++i) {
                 auto item = wal.entryAt(i);
                 ASSERT_EQ(item.status(), Status::Ok);
@@ -298,3 +327,81 @@ TEST(WalFault, LoseUnsyncedDataAndDirectoryEntries) {
     RecordProperty("power_cuts", static_cast<int>(checked));
 }
 }  // namespace
+
+TEST(WalFault, RewriteGroupsRecordsAndPreservesOffsets) {
+    using namespace statekv;
+    test::TempDir root;
+    SegmentedWal::Options options;
+    options.directory = root.path();
+    options.cluster_id = "rewrite";
+    options.node_id = 1;
+    options.segment_size = 1024 * 1024;
+    std::vector<WalEntry> batch(32, {1, 1, "record"});
+    batch.push_back({2, 1, std::string(SegmentedWal::kGroupBytes, 'x')});
+    batch.push_back({3, 1, "tail"});
+    {
+        auto opened = SegmentedWal::open(options);
+        ASSERT_EQ(opened.status(), Status::Ok);
+        pwrite_count = 0;
+        ASSERT_EQ(opened.value()->replaceSuffix(1, batch), Status::Ok);
+        EXPECT_EQ(pwrite_count, 4);  // 段头、小记录组、超限单条、尾组。
+        EXPECT_EQ(opened.value()->entryAt(34).value().payload, "tail");
+    }
+    auto reopened = SegmentedWal::open(options);
+    ASSERT_EQ(reopened.status(), Status::Ok);
+    for (Index i = 1; i <= batch.size(); ++i) {
+        auto record = reopened.value()->entryAt(i);
+        ASSERT_EQ(record.status(), Status::Ok);
+        EXPECT_EQ(record.value().payload, batch[i - 1].payload);
+        EXPECT_EQ(record.value().term, batch[i - 1].term);
+    }
+}
+
+TEST(WalFault, BatchSyncCountAndFailedSync) {
+    statekv::test::TempDir root;
+    statekv::SegmentedWal::Options options;
+    options.directory = root.path();
+    options.cluster_id = "batch";
+    options.node_id = 1;
+    auto opened = statekv::SegmentedWal::open(options);
+    ASSERT_EQ(opened.status(), statekv::Status::Ok);
+    auto& wal = *opened.value();
+    const std::vector<statekv::WalEntry> batch(32, {1, 1, "record"});
+    sync_count = 0;
+    ASSERT_EQ(wal.appendBatch(batch).status(), statekv::Status::Ok);
+    EXPECT_EQ(sync_count, 1);
+    inject_error = true;
+    remaining = 2;  // pwrite succeeds, fdatasync fails.
+    const auto result = wal.appendBatch(batch);
+    remaining = 0;
+    inject_error = false;
+    EXPECT_EQ(result.status(), statekv::Status::Unavailable);
+    EXPECT_EQ(wal.nextIndex(), 33U);
+    EXPECT_TRUE(wal.failed());
+    EXPECT_EQ(wal.appendBatch(batch).status(), statekv::Status::Unavailable);
+}
+
+TEST(WalFault, NoEarlyReplyAndRejectWaitingAfterSyncFailure) {
+    using namespace statekv;
+    test::TempDir root;
+    SegmentedWal::Options options;
+    options.directory = root.path();
+    options.cluster_id = "gate";
+    options.node_id = 1;
+    auto opened = SegmentedWal::open(options);
+    ASSERT_EQ(opened.status(), Status::Ok);
+    SyncGate block;
+    gate = &block;
+    GroupCommitWriter writer(std::move(opened).value());
+    auto first = writer.submit({1, 1, "first"});
+    block.entered.get_future().wait();
+    EXPECT_EQ(first.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+    std::vector<std::future<StatusOr<Index>>> waiting;
+    for (int i = 0; i < 128; ++i) waiting.push_back(writer.submit({1, 1, "pending"}));
+    EXPECT_EQ(writer.submit({1, 1, "overflow"}).get().status(), Status::Busy);
+    block.release.set_value();
+    writer.close();
+    gate = nullptr;
+    EXPECT_EQ(first.get().status(), Status::Unavailable);
+    for (auto& reply : waiting) EXPECT_EQ(reply.get().status(), Status::Unavailable);
+}

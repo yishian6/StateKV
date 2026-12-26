@@ -61,6 +61,16 @@ public:
     /// 追加并同步一条日志；成功时返回分配的 index。
     Status append(const WalEntry& entry, Index* assigned_index = nullptr);
 
+    static constexpr std::size_t kGroupEntries = 32;
+    static constexpr std::size_t kGroupBytes = 256 * 1024;
+
+    /**
+     * @brief 同步追加 1–32 条记录，载荷合计最多 256 KiB。成功返回首索引。
+     * 同段共享一次数据同步。跨段先同步再封口，失败或崩溃可能留下完整前缀，
+     * 不提供整批原子性。调用者只能在成功后确认；大记录使用 append。
+     */
+    [[nodiscard]] StatusOr<Index> appendBatch(const std::vector<WalEntry>& batch);
+
     /// 覆盖 index 并截断其后缀；index 必须位于 [start_index, next_slot] 内。
     Status writeAt(Index index, const WalEntry& entry);
 
