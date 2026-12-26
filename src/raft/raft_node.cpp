@@ -922,7 +922,7 @@ struct RaftNode::Impl {
     }
 };
 
-RaftNode::RaftNode(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+RaftNode::RaftNode(FactoryKey, std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
 StatusOr<std::string> RaftNode::recoverStatePath(const RaftNodeOptions& options) {
     using Path = StatusOr<std::string>;
@@ -967,7 +967,7 @@ StatusOr<std::unique_ptr<RaftNode>> RaftNode::start(RaftNodeOptions options,
         return StatusOr<std::unique_ptr<RaftNode>>(status);
     }
     return StatusOr<std::unique_ptr<RaftNode>>(
-        std::unique_ptr<RaftNode>(new RaftNode(std::move(impl))));
+        std::make_unique<RaftNode>(FactoryKey{}, std::move(impl)));
 }
 
 Status RaftNode::checkpointOffline(RaftNodeOptions options, KVStateMachine& machine) {

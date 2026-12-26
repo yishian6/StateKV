@@ -90,11 +90,11 @@ def run(server, cli, directory):
     config_path = write_config(directory, ports)
     nodes = {}
 
-    def launch(node):
+    def launch(node, init=False):
         log_path = directory / f"node{node}.log"
         with log_path.open("ab") as log:
             return subprocess.Popen(
-                [server, "--config", str(config_path), "--node", str(node)],
+                [server, "--config", str(config_path), "--node", str(node)] + (["--init"] if init else []),
                 stdout=log,
                 stderr=subprocess.STDOUT,
             )
@@ -138,9 +138,9 @@ def run(server, cli, directory):
     try:
         # Start followers first so the bootstrap node can add them immediately.
         for node in (2, 3):
-            nodes[node] = launch(node)
+            nodes[node] = launch(node, init=True)
             wait_tcp(ports[node + 2], {node: nodes[node]}, 20)
-        nodes[1] = launch(1)
+        nodes[1] = launch(1, init=True)
 
         for node in (1, 2, 3):
             wait_tcp(ports[node - 1], nodes, 45)

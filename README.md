@@ -22,12 +22,12 @@ StateKV 是一个面向 Linux 的 C++17 分布式键值存储项目，目标是�
 
 节点列表、节点编号、地址、客户端/Raft 端口和各自数据目录都来自 [config/cluster.textproto](config/cluster.textproto)。首版仍固定三个投票成员，运行期不做成员变更；`bootstrap_node_id` 指定唯一负责加入其他节点的引导节点。`data_dir` 相对配置文件所在目录解析。
 
-先启动非引导节点，再启动引导节点（引导节点需要其余节点已在监听）：
+仅新集群首次启动时为每个节点加 `--init`。重启时必须去掉该参数。若数据目录丢失或挂载异常，请先隔离节点并恢复存储，切勿用 `--init` 重建身份。先启动非引导节点，再启动引导节点（引导节点需要其余节点已在监听）：
 
 ```bash
-./build/debug-asan/statekv-server --config config/cluster.textproto --node 2
-./build/debug-asan/statekv-server --config config/cluster.textproto --node 3
-./build/debug-asan/statekv-server --config config/cluster.textproto --node 1
+./build/debug-asan/statekv-server --config config/cluster.textproto --node 2 --init
+./build/debug-asan/statekv-server --config config/cluster.textproto --node 3 --init
+./build/debug-asan/statekv-server --config config/cluster.textproto --node 1 --init
 ```
 
 三成员配置一致后各节点才打开客户端端口。命令行按 `leader_hint` 自动换节点路由：

@@ -15,7 +15,7 @@ def prepare(server, cli, root, ports, cluster, value):
     nodes = {}
     try:
         for i in (2, 3, 1):
-            nodes[i] = subprocess.Popen([server, "--config", config, "--node", str(i)])
+            nodes[i] = subprocess.Popen([server, "--config", config, "--node", str(i), "--init"])
             wait_tcp(ports[i + 2], nodes, 20)
         for i in range(3):
             wait_tcp(ports[i], nodes, 40)
@@ -73,3 +73,17 @@ if __name__ == "__main__":
         reject(config, root / "foreign/n1/state_db", "failed to open state_db")
         reject(config, root / "local/n2/state_db", "failed to open state_db")
         reject(config, root / "diverged/n1/state_db", "prefix mismatch")
+
+        # Simulate a missing volume and an empty replacement at the same path.
+        for node in ("1", "2"):
+            cmd = [server, "--config", config, "--node", node]
+            path = config.parent / ("n" + node)
+            for flags in (["--init"], ["--init", "--checkpoint-only"]):
+                result = subprocess.run(cmd + flags, timeout=6, capture_output=True)
+                assert result.returncode == (1 if len(flags) == 1 else 2), result
+            path.rename(root / ("offline" + node))
+            assert subprocess.run(cmd, timeout=6).returncode == 1
+            assert not path.exists()
+            path.mkdir()
+            assert subprocess.run(cmd, timeout=6).returncode == 1
+            assert not list(path.iterdir())

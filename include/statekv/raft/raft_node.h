@@ -43,7 +43,14 @@ struct RaftNodeOptions {
  * 提交队列有界；worker 线程负责 append_entries，NuRaft 提交线程独占访问 KVStateMachine。
  */
 class RaftNode final : public CommandService {
+    struct Impl;
+    struct FactoryKey {
+        explicit FactoryKey() {}
+    };
+
 public:
+    // 仅 start 可创建 FactoryKey，同时允许 make_unique 调用构造函数。
+    RaftNode(FactoryKey, std::unique_ptr<Impl> impl);
     /// 持有节点目录锁、打开业务库之前完成未决安装并选择业务库路径。
     static StatusOr<std::string> recoverStatePath(const RaftNodeOptions& options);
     static StatusOr<std::unique_ptr<RaftNode>> start(RaftNodeOptions options,
@@ -68,8 +75,6 @@ public:
     void stop();
 
 private:
-    struct Impl;
-    explicit RaftNode(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> impl_;
 };
 

@@ -31,18 +31,21 @@ volatile std::sig_atomic_t stop_requested = 0;
 void handleSignal(int) { stop_requested = 1; }
 
 void printUsage(const char* program) {
-    std::cerr << "usage: " << program << " --config FILE --node ID [--checkpoint-only]\n";
+    std::cerr << "usage: " << program << " --config FILE --node ID [--init | --checkpoint-only]\n";
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+    bool initialize = false;
     bool checkpoint_only = false;
     std::string config_path;
     std::uint32_t node_id = 0;
     for (int index = 1; index < argc; ++index) {
         const std::string argument = argv[index];
-        if (argument == "--checkpoint-only") {
+        if (argument == "--init") {
+            initialize = true;
+        } else if (argument == "--checkpoint-only") {
             checkpoint_only = true;
         } else if (argument == "--config" && index + 1 < argc) {
             config_path = argv[++index];
@@ -59,7 +62,7 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (config_path.empty() || node_id == 0) {
+    if (config_path.empty() || node_id == 0 || (initialize && checkpoint_only)) {
         printUsage(argv[0]);
         return 2;
     }
@@ -79,17 +82,21 @@ int main(int argc, char** argv) {
     std::error_code error;
     namespace fs = std::filesystem;
     const fs::path root(node->data_dir);
-    if (!checkpoint_only) fs::create_directories(root, error);
+    if (initialize) fs::create_directories(root, error);
     statekv::UniqueFd lock(::open(root.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC));
     if (error || !lock || ::flock(lock.get(), LOCK_EX | LOCK_NB) != 0) {
         std::cerr << "cannot lock node directory\n";
         return 1;
     }
     const bool fresh = fs::is_empty(root, error);
+    if (error || fresh != initialize) {
+        std::cerr << "only use --init for a new node with an empty directory\n";
+        return 1;
+    }
     const auto state_db_path = root / "state_db";
-    if (error || (fresh && checkpoint_only) || (!fresh && (!fs::is_regular_file(state_db_path / "CURRENT", error) ||
-                             !fs::is_regular_file(root / "raft_meta/CURRENT", error) ||
-                             !fs::is_regular_file(root / "raft_wal/MANIFEST", error)))) {
+    if (!fresh && (!fs::is_regular_file(state_db_path / "CURRENT", error) ||
+                   !fs::is_regular_file(root / "raft_meta/CURRENT", error) ||
+                   !fs::is_regular_file(root / "raft_wal/MANIFEST", error))) {
         std::cerr << "incomplete node storage, refusing initialization\n";
         return 1;
     }

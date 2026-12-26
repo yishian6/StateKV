@@ -58,10 +58,11 @@ class Cluster:
         self.device = Path(info(["findmnt","-no","SOURCE","-T",root]).strip()).name
         self.log = root / "prefill.log"
 
-    def start(self, i):
+    def start(self, i, initialize=False):
         with self.log.open("ab") as log:
             self.nodes[i] = subprocess.Popen([self.build / "statekv-server", "--config",
-                self.config, "--node", str(i)], stdout=log, stderr=log)
+                self.config, "--node", str(i)] + (["--init"] if initialize else []),
+                stdout=log, stderr=log)
 
     def probe(self, i):
         r = subprocess.run([self.build / "statekv-cli", "--config", self.config,
@@ -79,11 +80,11 @@ class Cluster:
             time.sleep(.1)
         raise RuntimeError("no healthy leader")
 
-    def launch(self, fresh=False):
+    def launch(self, fresh=False, initialize=False):
         if not fresh:
             shutil.copytree(self.base, self.live)
         for i in (2, 3, 1):
-            self.start(i)
+            self.start(i, initialize)
         for i in self.nodes:
             wait_tcp(self.ports[i-1], self.nodes, 40)
         primary = self.leader(fresh)
@@ -157,7 +158,7 @@ class Cluster:
             self.ports = [int(n) for key in ("client_port","raft_port")
                           for n in re.findall(key+r": (\d+)", raw)]
             save(self.root/"resume.json", dict(source=str(previous), confirmed=sum(offsets)))
-        primary = self.launch(True)
+        primary = self.launch(fresh=True, initialize=previous is None)
         if previous:
             self.catch_up()
             primary = self.leader()

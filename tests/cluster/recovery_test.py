@@ -18,10 +18,10 @@ config = write_config(root, ports)
 nodes = {}
 
 
-def start(i, wait=True):
+def start(i, wait=True, init=False):
     with (root / f"{i}.log").open("ab") as log:
         nodes[i] = subprocess.Popen(
-            [server, "--config", config, "--node", str(i)], stdout=log, stderr=log,
+            [server, "--config", config, "--node", str(i)] + (["--init"] if init else []), stdout=log, stderr=log,
             env=dict(os.environ, SKV_FAULT=scenario, SKV_TRIGGER=str(root / str(i))))
     if wait:
         wait_tcp(ports[i + 2], nodes, 20)
@@ -440,7 +440,7 @@ def restart_history(primary):
 
 def run():
     for i in (2, 3, 1):
-        start(i)
+        start(i, init=True)
     primary = leader()
     base = revision(ok(primary, *put("base")))
     for i in nodes:
