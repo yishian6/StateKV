@@ -132,7 +132,7 @@ ctest --test-dir build/release -R 'statekv_m0' -V
 
 ## 构建
 
-需要 Linux、支持 C++17 和 Sanitizer 的编译器、CMake 3.20+、Ninja、OpenSSL 开发库（≥ 1.1.1，系统库，不放入本地前缀）、pkg-config 和 Python 3.8+。默认开启 V4 目标，需要本地依赖前缀 `third_party/install` 中的 Protobuf 3.6.1、RocksDB 10.6.2、brpc 1.18.0、NuRaft 3.0.0 和 GoogleTest；不安装依赖时可用 `-DSTATEKV_BUILD_V4=OFF` 只构建公共基础库。brpc 集成测试和三节点集群测试在 ASan/UBSan 与 Release 下构建运行；TSan 只覆盖自有线程模块与 M0 验收，原因见 `AGENTS.md` 与本地 `docs/M1-progress.md`。
+需要 Linux、支持 C++17 和 Sanitizer 的编译器、CMake 3.20+、Ninja、OpenSSL 开发库（≥ 1.1.1，系统库，不放入本地前缀）、pkg-config 和 Python 3.8+。默认开启 V4 目标，需要本地依赖前缀 `third_party/install` 中的 Protobuf 3.6.1、RocksDB 10.6.2、brpc 1.18.0、NuRaft 3.0.0 和 GoogleTest；不安装依赖时可用 `-DSTATEKV_BUILD_V4=OFF` 只构建公共基础库。brpc 集成测试和三节点集群测试在 ASan/UBSan 与 Release 下构建运行；TSan 只覆盖自有线程模块与 M0 验收，原因见本地 `knowledge/rules.md` §4 与本地 `docs/M1-progress.md`。
 
 ```bash
 git clone --branch dev_zjh https://github.com/yishian6/StateKV.git
