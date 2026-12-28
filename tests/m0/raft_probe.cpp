@@ -4,6 +4,8 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <vector>
+#include <utility>
 
 #include <libnuraft/nuraft.hxx>
 #include "echo_state_machine.hxx"
@@ -62,12 +64,79 @@ public:
         auto response = buffer::alloc(sizeof(uint64_t) + data.size());
         buffer_serializer out(response);
         out.put_u64(index);
-        out.put_str(buffer_serializer(data).get_str());
+        const auto value = buffer_serializer(data).get_str();
+        out.put_str(value);
+        std::lock_guard<std::mutex> lock(mutex_);
+        applied_.emplace_back(index, value);
         return response;
     }
+    auto applied() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return applied_;
+    }
+private:
+    std::mutex mutex_;
+    std::vector<std::pair<nuraft::ulong, std::string>> applied_;
 };
 
-void propose(raft_server& node, ProbeMachine& machine) {
+// NuRaft 在调用用户回调后仍会 notify_all，结果对象保留到节点关闭。
+using PendingResults = std::vector<ptr<cmd_result<ptr<buffer>>>>;
+
+void probeBatch(raft_server& node, ProbeMachine& machine, nuraft::ulong previous,
+                PendingResults& pending) {
+    using namespace std::chrono_literals;
+    const std::vector<std::string> values{"first", "middle", "last"};
+    std::vector<ptr<buffer>> logs;
+    for (const auto& value : values) {
+        auto data = buffer::alloc(sizeof(uint32_t) + value.size());
+        buffer_serializer(data).put_str(value);
+        logs.push_back(data);
+    }
+
+    // 预提交只建立位置映射，业务结果必须从实际 apply 获取。
+    const auto term = node.get_term();
+    raft_server::req_ext_params params;
+    auto positions = std::make_shared<std::vector<std::pair<nuraft::ulong, nuraft::ulong>>>();
+    params.after_precommit_ = [positions](const raft_server::req_ext_cb_params& event) {
+        positions->emplace_back(event.log_idx, event.log_term);
+    };
+    params.expected_term_ = term + 1;
+    auto rejected = node.append_entries_ext(logs, params);
+    if (!rejected || rejected->get_accepted() || !positions->empty()) {
+        throw std::runtime_error("wrong-term batch reached precommit");
+    }
+    params.expected_term_ = term;
+    auto result = node.append_entries_ext(logs, params);
+    if (!result || !result->get_accepted() || positions->size() != values.size()) {
+        throw std::runtime_error("batch precommit mismatch");
+    }
+    pending.push_back(result);
+    auto completion = std::make_shared<std::promise<ptr<buffer>>>();
+    auto ready = completion->get_future();
+    result->when_ready([completion](ptr<buffer>& response, ptr<std::exception>& error) {
+        completion->set_value(error ? nullptr : response);
+    });
+    if (ready.wait_for(5s) != std::future_status::ready)
+        throw std::runtime_error("batch completion timed out");
+    auto response = ready.get();
+    if (!response || result->get_result_code() != cmd_result_code::OK)
+        throw std::runtime_error("batch completion failed");
+    const auto applied = machine.applied();
+    if (applied.size() != values.size() + 1)
+        throw std::runtime_error("unexpected apply count");
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        const auto index = previous + i + 1;
+        if (positions->at(i) != std::make_pair(index, term) ||
+            applied[i + 1] != std::make_pair(index, values[i]))
+            throw std::runtime_error("batch mapping mismatch");
+    }
+    buffer_serializer reply(response);
+    if (reply.get_u64() != previous + values.size() || reply.get_str() != values.back())
+        throw std::runtime_error("expected only the last apply result");
+    trace("verified batch tail", previous + values.size());
+}
+
+void propose(raft_server& node, ProbeMachine& machine, PendingResults& pending) {
     using namespace std::chrono_literals;
     const auto deadline = std::chrono::steady_clock::now() + 6s;
     while (!node.is_initialized() || !node.is_leader()) {
@@ -84,6 +153,7 @@ void propose(raft_server& node, ProbeMachine& machine) {
     if (!result || !result->get_accepted()) {
         throw std::runtime_error("proposal rejected");
     }
+    pending.push_back(result);
     auto completion = std::make_shared<std::promise<bool>>();
     auto ready = completion->get_future();
     result->when_ready([completion](ptr<buffer>& response, ptr<std::exception>& error) {
@@ -110,10 +180,12 @@ void propose(raft_server& node, ProbeMachine& machine) {
         machine.last_snapshot()->get_last_log_idx() != index) {
         throw std::runtime_error("snapshot index mismatch");
     }
+    probeBatch(node, machine, index, pending);
 }
 }  // namespace
 
 void probeRaft(int port) {
+    PendingResults pending;
     nuraft::raft_launcher launcher;
     nuraft::asio_service::options asio;
     asio.thread_pool_size_ = 2;
@@ -128,7 +200,7 @@ void probeRaft(int port) {
         throw std::runtime_error("NuRaft initialization failed");
     }
     try {
-        propose(*node, *machine);
+        propose(*node, *machine, pending);
     } catch (...) {
         launcher.shutdown();
         throw;
