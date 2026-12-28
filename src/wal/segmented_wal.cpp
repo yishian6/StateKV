@@ -741,34 +741,44 @@ struct SegmentedWal::Impl {
         return createNew();
     }
 
-    Status readRecordLocked(const RecordLocation& location, Index expected_index,
-                            WalRecord& record) const {
-        const std::string path = segmentPath(directory, location.file_id);
-        const UniqueFd fd(::open(path.c_str(), O_RDONLY));
-        if (!fd) {
-            return Status::Unavailable;
+    // 范围由持锁调用方校验。只使用已建立的索引定位，磁盘长度不能决定分配量。
+    Status readRangeLocked(Index begin, Index end, std::vector<WalRecord>& out,
+                           bool one_block = false) const {
+        const auto at = [&](Index i) -> const RecordLocation& {
+            return records[static_cast<std::size_t>(i - startIndexLocked())];
+        };
+        std::string bytes;
+        while (begin < end) {
+            const auto& first = at(begin);
+            Index limit = begin;
+            std::size_t size = 0;
+            while (limit < end) {
+                const auto& loc = at(limit);
+                const auto length = kRecordHeaderSize + loc.payload_len;
+                if (loc.file_id != first.file_id || (size && size + length > kGroupBytes))
+                    break;
+                if (loc.offset != first.offset + size) return Status::Corruption;
+                size += length;
+                ++limit;
+            }
+            const UniqueFd fd(::open(segmentPath(directory, first.file_id).c_str(), O_RDONLY));
+            if (!fd) return Status::Unavailable;
+            bytes.resize(size);
+            if (!preadAll(fd.get(), first.offset, bytes.data(), size)) return Status::Unavailable;
+            std::string_view remaining(bytes);
+            for (; begin < limit; ++begin) {
+                const auto& loc = at(begin);
+                const auto header = remaining.substr(0, kRecordHeaderSize);
+                const auto payload = remaining.substr(kRecordHeaderSize, loc.payload_len);
+                RecordHeader parsed;
+                if (!decodeRecordHeader(header, parsed) || parsed.index != begin ||
+                    parsed.term != loc.term || parsed.payload_len != loc.payload_len ||
+                    !verifyRecordCrc(header, payload, parsed.crc)) return Status::Corruption;
+                out.push_back({begin, parsed.term, parsed.type, std::string(payload)});
+                remaining.remove_prefix(kRecordHeaderSize + loc.payload_len);
+            }
+            if (one_block) break;
         }
-        std::string header(kRecordHeaderSize, '\0');
-        if (!preadAll(fd.get(), location.offset, &header[0], header.size())) {
-            return Status::Unavailable;
-        }
-        RecordHeader parsed;
-        if (!decodeRecordHeader(header, parsed) || parsed.index != expected_index ||
-            parsed.term != location.term || parsed.payload_len != location.payload_len) {
-            return Status::Corruption;
-        }
-        std::string payload(parsed.payload_len, '\0');
-        if (!payload.empty() &&
-            !preadAll(fd.get(), location.offset + kRecordHeaderSize, &payload[0], payload.size())) {
-            return Status::Unavailable;
-        }
-        if (!verifyRecordCrc(header, payload, parsed.crc)) {
-            return Status::Corruption;
-        }
-        record.index = expected_index;
-        record.term = parsed.term;
-        record.type = parsed.type;
-        record.payload = std::move(payload);
         return Status::Ok;
     }
 
@@ -1026,15 +1036,8 @@ struct SegmentedWal::Impl {
         }
         std::vector<WalRecord> replacement;
         replacement.reserve(static_cast<std::size_t>(index - startIndexLocked()) + batch.size());
-        for (Index current = startIndexLocked(); current < index; ++current) {
-            WalRecord record;
-            const auto& location = records[static_cast<std::size_t>(current - startIndexLocked())];
-            const auto status = readRecordLocked(location, current, record);
-            if (status != Status::Ok) {
-                return failLocked(status);
-            }
-            replacement.push_back(std::move(record));
-        }
+        const auto status = readRangeLocked(startIndexLocked(), index, replacement);
+        if (status != Status::Ok) return failLocked(status);
         for (const auto& entry : batch) {
             replacement.push_back({index++, entry.term, entry.type, entry.payload});
         }
@@ -1058,16 +1061,8 @@ struct SegmentedWal::Impl {
         if (first < nextIndexLocked()) {
             const Index begin = first > startIndexLocked() ? first : startIndexLocked();
             retained.reserve(static_cast<std::size_t>(nextIndexLocked() - begin));
-            for (Index current = begin; current < nextIndexLocked(); ++current) {
-                WalRecord record;
-                const auto& location =
-                    records[static_cast<std::size_t>(current - startIndexLocked())];
-                const auto status = readRecordLocked(location, current, record);
-                if (status != Status::Ok) {
-                    return failLocked(status);
-                }
-                retained.push_back(std::move(record));
-            }
+            const auto status = readRangeLocked(begin, nextIndexLocked(), retained);
+            if (status != Status::Ok) return failLocked(status);
         }
         return rewriteGenerationLocked(retained, last_index, new_base_term);
     }
@@ -1178,14 +1173,12 @@ StatusOr<WalRecord> SegmentedWal::entryAt(Index index) const {
     if (index < impl_->startIndexLocked() || index >= impl_->nextIndexLocked()) {
         return StatusOr<WalRecord>(Status::NotFound);
     }
-    WalRecord record;
-    const auto& location =
-        impl_->records[static_cast<std::size_t>(index - impl_->startIndexLocked())];
-    const auto status = impl_->readRecordLocked(location, index, record);
+    std::vector<WalRecord> result;
+    const auto status = impl_->readRangeLocked(index, index + 1, result);
     if (status != Status::Ok) {
         return StatusOr<WalRecord>(impl_->failLocked(status));
     }
-    return StatusOr<WalRecord>(std::move(record));
+    return StatusOr<WalRecord>(std::move(result.front()));
 }
 
 StatusOr<Term> SegmentedWal::termAt(Index index) const {
@@ -1203,7 +1196,7 @@ StatusOr<Term> SegmentedWal::termAt(Index index) const {
         impl_->records[static_cast<std::size_t>(index - impl_->startIndexLocked())].term);
 }
 
-StatusOr<std::vector<WalRecord>> SegmentedWal::entries(Index start, Index end) const {
+StatusOr<std::vector<WalRecord>> SegmentedWal::entries(Index start, Index end, bool one_block) const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (impl_->failed) {
         return StatusOr<std::vector<WalRecord>>(Status::Unavailable);
@@ -1212,17 +1205,10 @@ StatusOr<std::vector<WalRecord>> SegmentedWal::entries(Index start, Index end) c
         return StatusOr<std::vector<WalRecord>>(Status::InvalidRequest);
     }
     std::vector<WalRecord> result;
-    result.reserve(static_cast<std::size_t>(end - start));
-    for (Index index = start; index < end; ++index) {
-        WalRecord record;
-        const auto& location =
-            impl_->records[static_cast<std::size_t>(index - impl_->startIndexLocked())];
-        const auto status = impl_->readRecordLocked(location, index, record);
-        if (status != Status::Ok) {
-            return StatusOr<std::vector<WalRecord>>(impl_->failLocked(status));
-        }
-        result.push_back(std::move(record));
-    }
+    if (!one_block) result.reserve(static_cast<std::size_t>(end - start));
+    const auto status = impl_->readRangeLocked(start, end, result, one_block);
+    if (status != Status::Ok)
+        return StatusOr<std::vector<WalRecord>>(impl_->failLocked(status));
     return StatusOr<std::vector<WalRecord>>(std::move(result));
 }
 

@@ -640,3 +640,24 @@ TEST(WalBatch, SameBytesAsSingleAppendAcrossSegments) {
     }
     EXPECT_EQ(ReadBinary(singles.path() + "/MANIFEST"), ReadBinary(grouped.path() + "/MANIFEST"));
 }
+
+TEST(WalBatch, BlockScanStopsAtSegmentAndRejectsDamagedPayload) {
+    TempDir root;
+    auto wal = OpenWal(root.path(), 1024);
+    ASSERT_EQ(wal->replaceSuffix(1, {MakeEntry(1, "a"), MakeEntry(2, "b"),
+        MakeEntry(3, std::string(300000, 'x')), MakeEntry(4, "d")}), Status::Ok);
+    const auto block = wal->entries(1, 5, true);
+    ASSERT_EQ(block.status(), Status::Ok);
+    ASSERT_EQ(block.value().size(), 2U);
+    auto large = wal->entries(3, 5, true);
+    ASSERT_EQ(large.status(), Status::Ok);
+    ASSERT_EQ(large.value().size(), 1U);
+    EXPECT_EQ(large.value().front().payload.size(), 300000U);
+    const auto path = SegmentFiles(root.path()).front().second;
+    auto bytes = ReadBinary(path);
+    ASSERT_FALSE(bytes.empty());
+    bytes.back() ^= 1;
+    WriteBinary(path, bytes);
+    EXPECT_EQ(wal->entries(1, 5, true).status(), Status::Corruption);
+    EXPECT_TRUE(wal->failed());
+}

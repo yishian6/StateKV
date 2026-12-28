@@ -17,6 +17,7 @@ namespace {
 using namespace statekv;
 enum class Operation { Append, Replace, Compact, Install, Pack, Batch, PlainAppend };
 enum Exit { BeforePublish = 40, Published, Rejected, Finished, Unexpected };
+thread_local int pread_count = 0;
 thread_local int pwrite_count = 0;
 thread_local int sync_count = 0;
 struct SyncGate {
@@ -116,6 +117,11 @@ auto intercept(F call, int error, bool publishing = false, int sync_fd = -1, boo
 }  // namespace
 
 extern "C" {
+ssize_t __real_pread(int, void*, size_t, off_t);
+ssize_t __wrap_pread(int fd, void* data, size_t size, off_t offset) {
+    ++pread_count;
+    return __real_pread(fd, data, size, offset);
+}
 ssize_t __real_pwrite(int, const void*, size_t, off_t);
 ssize_t __real_write(int, const void*, size_t);
 int __real_fsync(int);
@@ -404,4 +410,25 @@ TEST(WalFault, NoEarlyReplyAndRejectWaitingAfterSyncFailure) {
     gate = nullptr;
     EXPECT_EQ(first.get().status(), Status::Unavailable);
     for (auto& reply : waiting) EXPECT_EQ(reply.get().status(), Status::Unavailable);
+}
+
+TEST(WalFault, CompactionReadsContiguousBlocks) {
+    using namespace statekv;
+    test::TempDir root;
+    SegmentedWal::Options options;
+    options.directory = root.path();
+    options.cluster_id = "scan";
+    options.node_id = 1;
+    options.segment_size = 8 * 1024 * 1024;
+    auto opened = SegmentedWal::open(options);
+    ASSERT_EQ(opened.status(), Status::Ok);
+    auto& wal = *opened.value();
+    std::vector<WalEntry> records(15000, {1, 1, std::string(256, 'v')});
+    ASSERT_EQ(wal.replaceSuffix(1, records), Status::Ok);
+    pread_count = 0;
+    ASSERT_EQ(wal.entries(1, 15001).status(), Status::Ok);
+    ASSERT_EQ(wal.compact(10000), Status::Ok);
+    EXPECT_LE(pread_count, 24);
+    EXPECT_EQ(wal.startIndex(), 10001U);
+    EXPECT_EQ(wal.nextIndex(), 15001U);
 }

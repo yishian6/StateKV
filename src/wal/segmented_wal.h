@@ -89,7 +89,9 @@ public:
 
     StatusOr<WalRecord> entryAt(Index index) const;
     StatusOr<Term> termAt(Index index) const;
-    StatusOr<std::vector<WalRecord>> entries(Index start, Index end) const;
+    /// 读取 [start,end)。one_block 只读同段首块，最多 256 KiB，超大记录单独返回。
+    StatusOr<std::vector<WalRecord>> entries(Index start, Index end,
+                                              bool one_block = false) const;
 
     Index startIndex() const;
     Index nextIndex() const;

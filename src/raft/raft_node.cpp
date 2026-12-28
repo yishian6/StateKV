@@ -8,6 +8,7 @@
 #include <atomic>
 #include <algorithm>
 #include <cstdlib>
+#include <cstdio>
 #include <rocksdb/db.h>
 #include <rocksdb/write_batch.h>
 #include <chrono>
@@ -303,8 +304,20 @@ public:
         attached_.store(true, std::memory_order_release);
     }
 
+    NodeId nodeId() const { return options_.node_id; }
+
     nuraft::cb_func::ReturnCode event(nuraft::cb_func::Type type, nuraft::cb_func::Param* param) {
         using Callback = nuraft::cb_func;
+        if (type == Callback::BecomeLeader || type == Callback::BecomeFollower) {
+            const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            std::fprintf(stderr, "raft_role us=%lld node=%d role=%s term=%llu leader=%d\n",
+                         static_cast<long long>(us), param->myId,
+                         type == Callback::BecomeLeader ? "leader" : "follower",
+                         param->ctx ? static_cast<unsigned long long>(
+                             *static_cast<const nuraft::ulong*>(param->ctx)) : 0ULL,
+                         param->leaderId);
+        }
         struct Source { int peer; Term term; };
         static thread_local Source source{};
         if (type == Callback::ProcessReq) {
@@ -486,6 +499,8 @@ public:
                          nuraft::async_result<bool>::handler_type& when_done) override {
         bool success = false;
         nuraft::ptr<std::exception> error;
+        using Clock = std::chrono::steady_clock;
+        const auto started = Clock::now();
         const auto config = s.get_last_config();
         const Index index = s.get_last_log_idx();
         auto snapshots = install_->snapshots();
@@ -513,8 +528,17 @@ public:
                 std::_Exit(EXIT_FAILURE);
             }
         }
+        const auto published = Clock::now();
         when_done(success, error);
         install_->authorized = 0;
+        const auto done = Clock::now();
+        const auto micros = [](auto d) {
+            return static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(d).count());
+        };
+        std::fprintf(stderr, "raft_snapshot us=%lld node=%u index=%llu ok=%d publish_us=%lld callback_us=%lld\n",
+                     micros(started.time_since_epoch()), static_cast<unsigned>(install_->nodeId()),
+                     static_cast<unsigned long long>(index), success, micros(published - started),
+                     micros(done - published));
         if (success && source_.collect(snapshots) != Status::Ok)
             std::cerr << "snapshot cleanup deferred at " << index << std::endl;
     }
