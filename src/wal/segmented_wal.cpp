@@ -6,6 +6,8 @@
 #include "wal/segmented_wal.h"
 
 #include <algorithm>
+#include <atomic>
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -395,7 +397,9 @@ struct SegmentedWal::Impl {
     Options options;
     std::filesystem::path directory;
     mutable std::mutex mutex;
-    bool failed = false;
+    // 写者先持 mutex，再短暂持 index_mutex 发布索引。元数据读者只取后者。
+    mutable std::mutex index_mutex;
+    std::atomic<bool> failed{false};
     std::uint64_t generation = 0;
     std::string cluster_id;
     std::uint64_t node_id = 0;
@@ -915,15 +919,18 @@ struct SegmentedWal::Impl {
             old_ids.push_back(segment.file_id);
         }
         generation += 1;
-        base_index = new_base;
-        base_term = new_base_term;
+        {
+            std::lock_guard<std::mutex> publish(index_mutex);
+            base_index = new_base;
+            base_term = new_base_term;
+            records.swap(new_records);
+        }
         next_file_id = allocated_next;
         segments = std::move(new_segments);
         active_file_id = new_active_id;
         active_fd = std::move(new_active_fd);
         active_offset = new_active_offset;
         active_has_records = new_active_has_records;
-        records = std::move(new_records);
 
         std::vector<std::uint64_t> new_ids;
         for (const auto& segment : segments) {
@@ -982,6 +989,7 @@ struct SegmentedWal::Impl {
         if (count > std::numeric_limits<Index>::max() - first)
             return failLocked(Status::InvalidRequest);
 
+        std::array<RecordLocation, SegmentedWal::kGroupEntries> pending;
         std::string bytes;
         for (std::size_t begin = 0; begin < count;) {
             const auto recordSize = [&](std::size_t i) {
@@ -1010,14 +1018,18 @@ struct SegmentedWal::Impl {
                 ::fdatasync(active_fd.get()) != 0) {
                 return failLocked(Status::Unavailable);
             }
-            // 仅把已完成同步的连续前缀纳入索引。
+            // 切段后仍保留旧的可见尾，整批同步完再一次发布。
             for (auto i = begin; i < end; ++i) {
-                records.push_back(RecordLocation{active_file_id, active_offset,
-                    static_cast<std::uint32_t>(entries[i].payload.size()), entries[i].term});
+                pending[i] = RecordLocation{active_file_id, active_offset,
+                    static_cast<std::uint32_t>(entries[i].payload.size()), entries[i].term};
                 active_offset += recordSize(i);
             }
             active_has_records = true;
             begin = end;
+        }
+        {
+            std::lock_guard<std::mutex> publish(index_mutex);
+            for (std::size_t i = 0; i < count; ++i) records.push_back(pending[i]);
         }
         if (assigned_index) *assigned_index = first;
         return Status::Ok;
@@ -1181,12 +1193,12 @@ StatusOr<WalRecord> SegmentedWal::entryAt(Index index) const {
     return StatusOr<WalRecord>(std::move(result.front()));
 }
 
-StatusOr<Term> SegmentedWal::termAt(Index index) const {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
+StatusOr<Term> SegmentedWal::termAt(Index index, bool include_base) const {
+    std::lock_guard<std::mutex> lock(impl_->index_mutex);
     if (impl_->failed) {
         return StatusOr<Term>(Status::Unavailable);
     }
-    if (index == impl_->base_index) {
+    if (include_base && index == impl_->base_index) {
         return StatusOr<Term>(impl_->base_term);
     }
     if (index < impl_->startIndexLocked() || index >= impl_->nextIndexLocked()) {
@@ -1213,12 +1225,12 @@ StatusOr<std::vector<WalRecord>> SegmentedWal::entries(Index start, Index end, b
 }
 
 Index SegmentedWal::startIndex() const {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
+    std::lock_guard<std::mutex> lock(impl_->index_mutex);
     return impl_->startIndexLocked();
 }
 
 Index SegmentedWal::nextIndex() const {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
+    std::lock_guard<std::mutex> lock(impl_->index_mutex);
     return impl_->nextIndexLocked();
 }
 

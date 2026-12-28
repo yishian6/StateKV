@@ -88,7 +88,8 @@ public:
     Status flush();
 
     StatusOr<WalRecord> entryAt(Index index) const;
-    StatusOr<Term> termAt(Index index) const;
+    /// include_base 为 false 时不返回已压缩边界的任期，与 NuRaft term_at 一致。
+    StatusOr<Term> termAt(Index index, bool include_base = true) const;
     /// 读取 [start,end)。one_block 只读同段首块，最多 256 KiB，超大记录单独返回。
     StatusOr<std::vector<WalRecord>> entries(Index start, Index end,
                                               bool one_block = false) const;

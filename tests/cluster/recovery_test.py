@@ -19,10 +19,13 @@ nodes = {}
 
 
 def start(i, wait=True, init=False):
+    batch_fault_mode = scenario.startswith(("batch_", "group_"))
     with (root / f"{i}.log").open("ab") as log:
         nodes[i] = subprocess.Popen(
             [server, "--config", config, "--node", str(i)] + (["--init"] if init else []), stdout=log, stderr=log,
-            env=dict(os.environ, SKV_FAULT=scenario, SKV_TRIGGER=str(root / str(i))))
+            env=dict(os.environ, SKV_FAULT="batch" if batch_fault_mode else scenario,
+                     SKV_BATCH_FAULT=scenario if batch_fault_mode or scenario == "single_slow" else "",
+                     SKV_TRIGGER=str(root / str(i))))
     if wait:
         wait_tcp(ports[i + 2], nodes, 20)
 
@@ -58,6 +61,8 @@ def ok(i, *args):
 
 
 def put(key):
+    if key.startswith("probe-") and scenario in ("group_small", "group_error", "group_crash"):
+        return ["--client-id", key, "--request-id", "1", "put", key, key + "-payload"]
     return ["--client-id", key, "--request-id", "1", "put", key, key + "x" * 1100]
 
 
@@ -438,6 +443,234 @@ def restart_history(primary):
                    check=True, timeout=15)
 
 
+def slow_sync(primary, base):
+    from concurrent.futures import ThreadPoolExecutor
+
+    def log(i):
+        return (root / f"{i}.log").read_text()
+
+    def wait_until(predicate, seconds, reason):
+        deadline = time.monotonic() + seconds
+        while not predicate():
+            assert time.monotonic() < deadline, reason
+            time.sleep(0.005)
+
+    peers = [i for i in nodes if i != primary]
+    beats = log(primary).count("probe_heartbeat")
+    wait_until(lambda: log(primary).count("probe_heartbeat") > beats, 2, "no heartbeat before stall")
+    offsets = {i: len(log(i)) for i in peers}
+    # 单条基线不启用批量适配器，阻塞首次同步。两种三条提案均阻塞第二段。
+    single = scenario == "single_slow"
+    keys = ["probe-alpha"] if single else ["probe-alpha", "probe-beta", "probe-gamma"]
+    (root / f"{primary}.arm").touch()
+    if not single:
+        (root / str(primary)).touch()
+    with ThreadPoolExecutor(max_workers=len(keys)) as pool:
+        writes = [pool.submit(call, primary, *put(key)) for key in keys]
+        try:
+            wait_until((root / f"{primary}.arm.hit").exists, 3, "missed sync gate")
+            start = time.monotonic()
+            beats = log(primary).count("probe_heartbeat")
+            assert sum(contains(primary, key) for key in keys) == (1 if single else 2)
+            assert not any(w.done() and "KV_STATUS_OK" in w.result().stdout for w in writes)
+            # 不探测旧主，避免客户端超时掩盖另一侧已完成的选举。
+            # 角色回调后可能立即进入更高任期。首次观察与可写时间分开计。
+            def newest_leader():
+                events = [(int(term), i) for i in peers
+                          for term in re.findall(r"role=leader term=(\d+)", log(i)[offsets[i]:])]
+                return max(events)[1] if events else None
+
+            if scenario != "group_slow":
+                # 超过默认最大选举超时，双锁路径应能继续向已追平的副本发送心跳。
+                time.sleep(0.8)
+                assert log(primary).count("probe_heartbeat") > beats, "heartbeat blocked"
+                assert not newest_leader(), "leader changed while syncing"
+                assert not any(w.done() for w in writes)
+                assert not any(contains(i, key) for i in peers for key in keys)
+                (root / f"{primary}.release").touch()
+                versions = []
+                for key, write in zip(keys, writes):
+                    reply = write.result()
+                    assert reply.returncode == 0 and reply.stdout.startswith("KV_STATUS_OK"), reply
+                    versions.append(revision(reply.stdout))
+                    verify(primary, key, versions[-1])
+                kill(primary)
+                current = leader()
+                verify(current, "base", base)
+                for key, version in zip(keys, versions):
+                    verify(current, key, version)
+                return
+            wait_until(newest_leader, 4, "no replacement during stalled sync")
+            elapsed = (time.monotonic() - start) * 1000
+            while True:
+                replacement = newest_leader()
+                reply = call(replacement, *put("during-stall"))
+                if reply.stdout.startswith("KV_STATUS_NOT_LEADER"):
+                    assert time.monotonic() - start < 4, reply
+                    time.sleep(0.02)
+                    continue
+                assert reply.returncode == 0 and reply.stdout.startswith("KV_STATUS_OK"), reply
+                marker = revision(reply.stdout)
+                writable = (time.monotonic() - start) * 1000
+                break
+            assert log(primary).count("probe_heartbeat") == beats
+            assert nodes[primary].poll() is None
+            assert not any(contains(i, key) for i in peers for key in keys)
+            print(f"{scenario} stalled leader={primary} replacement={replacement} "
+                  f"observed_ms={elapsed:.1f} writable_ms={writable:.1f}")
+        finally:
+            (root / f"{primary}.release").touch()
+        replies = [w.result() for w in writes]
+        assert all(r.returncode in (1, 3) and "KV_STATUS_OK" not in r.stdout for r in replies), replies
+    await_record(primary, "during-stall")
+    verify(replacement, "base", base)
+    verify(replacement, "during-stall", marker)
+    revisions = {}
+    for key in keys:
+        assert call(replacement, "get", key).stdout.startswith("KV_STATUS_NOT_FOUND")
+        revisions[key] = revision(ok(replacement, *put(key)))
+    assert len(set(revisions.values())) == len(keys)
+    # 旧主的未提交后缀也含相同载荷，必须用重试后的新记录证明已追平。
+    fence = revision(ok(replacement, *put("after-stall")))
+    await_record(primary, "after-stall")
+    kill(replacement)
+    current = leader()
+    verify(current, "base", base)
+    verify(current, "during-stall", marker)
+    verify(current, "after-stall", fence)
+    for key, rev in revisions.items():
+        verify(current, key, rev)
+
+
+def batch_fault(primary, base):
+    from concurrent.futures import ThreadPoolExecutor
+    followers = [i for i in nodes if i != primary]
+    quorum = scenario == "batch_quorum"
+    shared = scenario in ("group_small", "group_cross")
+    success = quorum or shared
+    victims = followers if quorum else [primary]
+    keys = ["probe-alpha", "probe-beta", "probe-gamma"]
+    for i in victims:
+        (root / f"{i}.arm").touch()
+    (root / str(primary)).touch()
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        writes = [pool.submit(call, primary, *put(key)) for key in keys]
+        if success:
+            # 旧路径阻塞两个跟随者。共享路径阻塞 Leader 的首段或第二段。
+
+            try:
+                deadline = time.monotonic() + 3
+                while not all((root / f"{i}.arm.hit").exists() for i in victims):
+                    assert time.monotonic() < deadline, "missed sync gate"
+                    time.sleep(0.002)
+                for i in victims:
+                    count = 3 if scenario == "group_small" else 2
+                    assert sum(contains(i, key) for key in keys) == count, "wrong sync boundary"
+                time.sleep(0.04)
+                assert not any(w.done() for w in writes), "premature reply"
+                if shared:
+                    for i in followers:
+                        assert not any(contains(i, key) for key in keys), "premature replication"
+                (root / f"{victims[0]}.release").touch()
+                replies = [w.result(timeout=2) for w in writes]
+                assert all(r.returncode == 0 and r.stdout.startswith("KV_STATUS_OK")
+                           for r in replies), replies
+            finally:
+                for i in victims:
+                    (root / f"{i}.release").touch()
+        else:
+            replies = [w.result() for w in writes]
+            assert all(r.returncode in (1, 3) and "KV_STATUS_OK" not in r.stdout
+                       for r in replies), replies
+    assert (root / f"{primary}.hit").exists()
+    if success:
+        log = (root / f"{primary}.log").read_text()
+        assert "batch_probe bound=3 valid=1" in log
+        if shared:
+            expected = 1 if scenario == "group_small" else 3
+            assert f"group_probe records=3 syncs={expected}\n" in log, log[-1000:]
+        for i in nodes:
+            for key in keys:
+                await_record(i, key)
+        kill(primary)
+    else:
+        expected = 86 if scenario in ("batch_crash", "group_crash") else 1
+        assert nodes[primary].wait(timeout=10) == expected
+        nodes.pop(primary)
+        assert (root / f"{primary}.arm.hit").exists()
+        # 进程退出不模拟掉电。页缓存中的可见记录只用于核对注入位置。
+        count = 3 if scenario in ("batch_tail", "group_error", "group_crash") else 2
+        assert sum(contains(primary, key) for key in keys) == count
+        for i in followers:
+            assert not any(contains(i, key) for key in keys)
+    elected = leader()
+    verify(elected, "base", base)
+    revisions = []
+    for key, reply in zip(keys, replies):
+        if success:
+            rev = revision(reply.stdout)
+        else:
+            assert call(elected, "get", key).stdout.startswith("KV_STATUS_NOT_FOUND")
+            rev = revision(ok(elected, *put(key)))
+        verify(elected, key, rev)
+        revisions.append(rev)
+    assert len(set(revisions)) == 3
+    start(primary)
+    wait_tcp(ports[primary - 1], nodes, 30)
+    # 在原主回归后写新标记，避免旧的未提交后缀被当作追平证据。
+    marker = revision(ok(elected, *put("after-batch")))
+    await_record(primary, "after-batch")
+    kill(elected)
+    elected = leader()
+    verify(elected, "after-batch", marker)
+    for key, rev in zip(keys, revisions):
+        verify(elected, key, rev)
+
+
+def batch_probe(primary, base):
+    from concurrent.futures import ThreadPoolExecutor
+    # 三个操作互不依赖，任何排队顺序都应得到不同的结果。
+    log_path = root / f"{primary}.log"
+    before = log_path.read_text()
+    if scenario == "group_drain":
+        assert "group_probe" not in before  # 单独提交的 base 走原路径。
+    (root / str(primary)).touch()
+    args = [put("new-key"),
+            ["--client-id", "conflict", "--request-id", "1", "cas", "base", "0", "wrong"],
+            ["get", "base"]]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = [pool.submit(call, primary, *a) for a in args]
+        if scenario == "group_drain":
+            deadline = time.monotonic() + 3
+            try:
+                while log_path.read_text().count("probe_enqueued") < before.count("probe_enqueued") + 3:
+                    assert time.monotonic() < deadline, "missing queued requests"
+                    time.sleep(0.002)
+            finally:
+                (root / f"{primary}.release").touch()
+        created, conflict, read = [f.result() for f in futures]
+    log = (root / f"{primary}.log").read_text()
+    assert "batch_probe bound=3 valid=1" in log
+    if scenario in ("group_mixed", "group_drain", "group_config"):
+        assert "group_probe records=3 " in log
+    if scenario == "group_config":
+        assert "config_probe blocked=1 committed_after_batch=1" in log
+    assert created.returncode == 0 and created.stdout.startswith("KV_STATUS_OK"), created
+    written = revision(created.stdout)
+    assert written > base
+    assert conflict.stdout.startswith("KV_STATUS_CONFLICT") and revision(conflict.stdout) == base, conflict
+    assert read.returncode == 0 and f'value="{put("base")[-1]}"' in read.stdout, read
+    assert revision(read.stdout) == base
+    for node in nodes:
+        await_record(node, "new-key")
+    kill(primary)
+    replacement = leader()
+    verify(replacement, "new-key", written)
+    again = call(replacement, *args[1])
+    assert again.stdout.startswith("KV_STATUS_CONFLICT") and revision(again.stdout) == base, again
+    verify(replacement, "base", base)
+
+
 def run():
     for i in (2, 3, 1):
         start(i, init=True)
@@ -445,6 +678,12 @@ def run():
     base = revision(ok(primary, *put("base")))
     for i in nodes:
         await_record(i, "base")
+    if scenario in ("batch", "group_mixed", "group_drain", "group_config"):
+        return batch_probe(primary, base)
+    if scenario in ("single_slow", "batch_slow", "group_slow"):
+        return slow_sync(primary, base)
+    if scenario.startswith(("batch_", "group_")):
+        return batch_fault(primary, base)
     if scenario == "snapshot_restart_history":
         return restart_history(primary)
     if scenario in ("snapshot", "snapshot_crash"):

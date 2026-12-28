@@ -5,6 +5,11 @@ add_test(NAME statekv_three_node_cluster
             $<TARGET_FILE:statekv-server> $<TARGET_FILE:statekv-cli>)
 set_tests_properties(statekv_three_node_cluster PROPERTIES TIMEOUT 180)
 
+add_test(NAME statekv_three_node_group_commit
+    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/cluster_test.py
+            $<TARGET_FILE:statekv-server> $<TARGET_FILE:statekv-cli> --group-commit)
+set_tests_properties(statekv_three_node_group_commit PROPERTIES TIMEOUT 180)
+
 add_test(NAME statekv_state_binding
     COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/state_binding_test.py
             $<TARGET_FILE:statekv-server> $<TARGET_FILE:statekv-cli>)
@@ -12,9 +17,12 @@ set_tests_properties(statekv_state_binding PROPERTIES TIMEOUT 180)
 
 # 单独链接小段节点，生产服务不包含注入入口。
 add_executable(statekv-recovery-node
+    ${PROJECT_SOURCE_DIR}/src/raft/group_proposal.cpp
+    ${PROJECT_SOURCE_DIR}/src/raft/disk_log_store.cpp
     ${PROJECT_SOURCE_DIR}/apps/server_main.cpp
     ${PROJECT_SOURCE_DIR}/src/raft/raft_node.cpp)
 target_compile_definitions(statekv-recovery-node PRIVATE STATEKV_TEST_SMALL_SEGMENTS)
+target_include_directories(statekv-recovery-node PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src)
 target_include_directories(statekv-recovery-node SYSTEM PRIVATE ${BRPC_INCLUDE_DIRS})
 target_link_directories(statekv-recovery-node PRIVATE ${BRPC_STATIC_LIBRARY_DIRS})
 target_link_libraries(statekv-recovery-node PRIVATE
@@ -27,6 +35,10 @@ function(recovery_test scenario)
         $<TARGET_FILE:statekv-recovery-node> $<TARGET_FILE:statekv-cli> ${scenario})
     set_tests_properties(statekv_recovery_${scenario} PROPERTIES TIMEOUT 100)
 endfunction()
+recovery_test(batch)
+recovery_test(group_mixed)
+recovery_test(group_drain)
+recovery_test(group_config)
 recovery_test(followers)
 recovery_test(conflict)
 recovery_test(snapshot)
@@ -35,7 +47,8 @@ if(CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo)$")
     target_sources(statekv-recovery-node PRIVATE node_fault.cpp)
     target_link_options(statekv-recovery-node PRIVATE
         -Wl,--wrap=pwrite,--wrap=fsync,--wrap=fdatasync,--wrap=rename)
-    foreach(scenario snapshot_crash snapshot_before snapshot_after snapshot_error enospc eio sync manifest crash meta state)
+    foreach(scenario single_slow batch_slow group_slow group_small group_cross group_error group_crash group_split_error
+                     batch_sync batch_crash batch_tail batch_quorum snapshot_crash snapshot_before snapshot_after snapshot_error enospc eio sync manifest crash meta state)
         recovery_test(${scenario})
     endforeach()
 endif()

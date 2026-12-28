@@ -31,7 +31,7 @@ volatile std::sig_atomic_t stop_requested = 0;
 void handleSignal(int) { stop_requested = 1; }
 
 void printUsage(const char* program) {
-    std::cerr << "usage: " << program << " --config FILE --node ID [--init | --checkpoint-only]\n";
+    std::cerr << "usage: " << program << " --config FILE --node ID [--group-commit] [--init | --checkpoint-only]\n";
 }
 
 }  // namespace
@@ -39,12 +39,15 @@ void printUsage(const char* program) {
 int main(int argc, char** argv) {
     bool initialize = false;
     bool checkpoint_only = false;
+    bool group_commit = false;
     std::string config_path;
     std::uint32_t node_id = 0;
     for (int index = 1; index < argc; ++index) {
         const std::string argument = argv[index];
         if (argument == "--init") {
             initialize = true;
+        } else if (argument == "--group-commit") {
+            group_commit = true;
         } else if (argument == "--checkpoint-only") {
             checkpoint_only = true;
         } else if (argument == "--config" && index + 1 < argc) {
@@ -102,6 +105,7 @@ int main(int argc, char** argv) {
     }
     statekv::RaftNodeOptions raft_options;
     raft_options.fresh = fresh;
+    raft_options.group_commit = group_commit;
     raft_options.data_dir = root.string();
     raft_options.cluster_id = config.cluster_id;
     raft_options.node_id = node_id;

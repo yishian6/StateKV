@@ -57,6 +57,11 @@ void checkVisibility(bool fail) {
         return store.append(entry);
     });
     ASSERT_EQ(sync.entered.get_future().wait_for(2s), std::future_status::ready);
+    auto metadata = std::async(std::launch::async, [&] {
+        return store.start_index() == 1 && store.next_slot() == 1 && store.term_at(1) == 0;
+    });
+    ASSERT_EQ(metadata.wait_for(1s), std::future_status::ready);
+    EXPECT_TRUE(metadata.get());
     std::promise<void> reading;
     auto reader = std::async(std::launch::async, [&] {
         reading.set_value();

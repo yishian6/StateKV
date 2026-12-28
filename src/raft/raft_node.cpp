@@ -37,6 +37,10 @@
 #include "snapshot_source.h"
 #include <filesystem>
 #include "proposal_queue.h"
+#include "group_proposal.h"
+#ifdef STATEKV_TEST_SMALL_SEGMENTS
+#include "batch_probe.h"
+#endif
 #include "statekv/kv/state_machine.h"
 
 namespace statekv {
@@ -308,6 +312,15 @@ public:
 
     nuraft::cb_func::ReturnCode event(nuraft::cb_func::Type type, nuraft::cb_func::Param* param) {
         using Callback = nuraft::cb_func;
+#ifdef STATEKV_TEST_SMALL_SEGMENTS
+        if (type == Callback::HeartBeat) {
+            const auto* mode = std::getenv("SKV_BATCH_FAULT");
+            if (mode && (std::string_view(mode) == "group_slow" ||
+                         std::string_view(mode) == "batch_slow" ||
+                         std::string_view(mode) == "single_slow"))
+                std::fprintf(stderr, "probe_heartbeat\n");
+        }
+#endif
         if (type == Callback::BecomeLeader || type == Callback::BecomeFollower) {
             const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -438,6 +451,9 @@ public:
                        nuraft::ptr<DiskLogStore> store, std::shared_ptr<OnlineInstall> install)
         : machine_(machine), fatal_(fatal), store_(std::move(store)), install_(std::move(install)) {}
 
+    // 在启动 NuRaft 前设置，之后只读，生命周期覆盖所有 apply。
+    std::shared_ptr<ProposalQueue> batch_queue;
+
     nuraft::ptr<nuraft::buffer> commit(const nuraft::ulong log_idx,
                                        nuraft::buffer& data) override {
         if (fatal_.load(std::memory_order_acquire)) {
@@ -449,12 +465,14 @@ public:
             return encodeApplyResult(ApplyResult{Status::Corruption, {}, 0, 0});
         }
 
-        auto applied = machine_.apply(log_idx, command, store_->term_at(log_idx));
+        const auto term = store_->term_at(log_idx);
+        auto applied = machine_.apply(log_idx, command, term);
         if (applied.status() != Status::Ok) {
             fatal_.store(true, std::memory_order_release);
             return encodeApplyResult(ApplyResult{applied.status(), {}, 0, 0});
         }
         install_->progress.store(log_idx);
+        if (batch_queue) batch_queue->recordApplied(term, log_idx, applied.value());
         return encodeApplyResult(std::move(applied).value());
     }
 
@@ -742,13 +760,21 @@ struct RaftNode::Impl {
         params.parallel_log_appending_ = false;
         params.snapshot_distance_ = 10000;
         params.reserved_log_items_ = 5000;
+        bool batch = options.group_commit;
+        bool shared = batch;
 #ifdef STATEKV_TEST_SMALL_SEGMENTS
         const char* scenario = std::getenv("SKV_FAULT");
+        batch = scenario && std::string_view(scenario) == "batch";
+        shared = sharedProbeEnabled();
         if (scenario && std::string_view(scenario).find("snapshot") == 0) {
             params.snapshot_distance_ = 12;
             params.reserved_log_items_ = 4;
         }
 #endif
+        // 在 launcher 启动回调前发布队列。共享批必须与配置追加在主锁下串行。
+        proposals = std::make_shared<ProposalQueue>(options.service_options, options.request_timeout);
+        if (batch) state_machine->batch_queue = proposals;
+        if (shared) params.locking_method_type_ = nuraft::raft_params::single_mutex;
         install->reserved = params.reserved_log_items_;
         params.use_new_joiner_type_ = true;
         nuraft::raft_server::init_options init_options;
@@ -765,7 +791,6 @@ struct RaftNode::Impl {
             return Status::Unavailable;
         }
         install->attach(raft);
-        proposals = std::make_shared<ProposalQueue>(options.service_options, options.request_timeout);
         worker = std::thread([this] { run(); });
         return Status::Ok;
     }
@@ -852,7 +877,12 @@ struct RaftNode::Impl {
             return SubmitOutcome{Status::NotLeader,
                                  leader > 0 ? static_cast<std::uint32_t>(leader) : 0};
         }
-        return {proposals->submit(std::move(command), std::move(completion)), 0};
+        const auto status = proposals->submit(std::move(command), std::move(completion));
+#ifdef STATEKV_TEST_SMALL_SEGMENTS
+        if (state_machine->batch_queue && status == Status::Ok)
+            std::fprintf(stderr, "probe_enqueued\n");
+#endif
+        return {status, 0};
     }
 
     static ApplyResult resultFromCommandResult(
@@ -909,6 +939,7 @@ struct RaftNode::Impl {
                 continue;
             }
             try {
+                if (state_machine->batch_queue && tryGroupProposal(*raft, proposals, item)) continue;
                 propose(item);
             } catch (const std::exception&) {
                 fatal.store(true, std::memory_order_release);

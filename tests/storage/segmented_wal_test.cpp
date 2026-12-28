@@ -6,6 +6,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
+#include <future>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -517,6 +519,33 @@ TEST(SegmentedWalTest, RejectsOutOfRangeAndIdentityErrors) {
 }  // namespace
 
 namespace {
+TEST(WalBatch, ReadersSeeOnlyPublishedBatchesAcrossGenerationChanges) {
+    TempDir root;
+    auto wal = OpenWal(root.path(), 110);
+    std::atomic<bool> stop{false};
+    std::promise<void> started;
+    auto reader = std::async(std::launch::async, [&] {
+        started.set_value();
+        do {
+            // 批次和替换均为三条，压缩每次只移除整批。各次查询可以跨代。
+            if (wal->nextIndex() % 3 != 1 || wal->startIndex() % 3 != 1) return false;
+            const auto term = wal->termAt(wal->nextIndex() - 1);
+            if (term.status() != Status::Ok && term.status() != Status::NotFound) return false;
+        } while (!stop.load());
+        return true;
+    });
+    started.get_future().wait();
+    for (Index i = 0; i < 8; ++i) {
+        const std::vector<WalEntry> batch(3, MakeEntry(i + 1, "published"));
+        EXPECT_EQ(wal->appendBatch(batch).status(), Status::Ok);
+        EXPECT_EQ(wal->replaceSuffix(3 * i + 1, batch), Status::Ok);
+        if (i) { EXPECT_EQ(wal->compact(3 * i), Status::Ok); }
+    }
+    stop.store(true);
+    EXPECT_TRUE(reader.get());
+    EXPECT_EQ(wal->nextIndex(), 25u);
+}
+
 TEST(WalBatch, RolloverAndReopen) {
     TempDir root;
     auto wal = OpenWal(root.path(), 110);
