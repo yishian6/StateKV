@@ -94,6 +94,23 @@ TEST(SegmentedWalTest, Crc32cKnownVector) {
     EXPECT_EQ(statekv::crc32cExtend(prefix, "56789"), 0xE3069283U);
 }
 
+TEST(SegmentedWalTest, Crc32cMatchesBitwiseReferenceAcrossUnalignedTails) {
+    std::string bytes;
+    for (int i = 0; i < 264; ++i) bytes.push_back(static_cast<char>(i));
+    for (std::size_t offset = 0; offset < 8; ++offset) {
+        const auto input = std::string_view(bytes).substr(offset);
+        constexpr std::uint32_t seed = 0x12345678U;
+        auto expected = ~seed;
+        for (std::size_t length = 0; length <= input.size(); ++length) {
+            EXPECT_EQ(statekv::crc32cExtend(seed, input.substr(0, length)), ~expected);
+            if (length == input.size()) break;
+            expected ^= static_cast<unsigned char>(input[length]);
+            for (int bit = 0; bit < 8; ++bit)
+                expected = (expected >> 1) ^ ((expected & 1U) ? 0x82f63b78U : 0U);
+        }
+    }
+}
+
 TEST(SegmentedWalTest, EmptyOpenReopenAndAppendRead) {
     TempDir root;
     const std::string directory = root.path() + "/raft_wal";

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -204,11 +205,22 @@ Status SnapshotStore::collectOnStartup() const try {
     return Status::Unavailable;
 }
 
-Status SnapshotStore::publish(const SnapshotBoundary& b, bool automatic) try {
+Status SnapshotStore::publish(const SnapshotBoundary& b, bool automatic,
+                              SnapshotTimings* timings) try {
+    using Clock = std::chrono::steady_clock;
+    auto mark = Clock::now();
+    const auto elapsed = [&mark] {
+        const auto now = Clock::now();
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(now - mark).count();
+        mark = now;
+        return us;
+    };
+    SnapshotTimings phases;
     if (!validBoundary(b) || !node_ || cluster_.empty()) return Status::InvalidRequest;
     if (b.index != machine_.appliedIndex() || b.prefix != machine_.appliedPrefix())
         return Status::Conflict;
     const auto old = loadLatest();
+    phases.previous_us = elapsed();
     if (old.status() == Status::Ok) {
         const auto& prev = old.value();
         if (prev.index >= b.index || prev.term > b.term || prev.config_index > b.config_index ||
@@ -225,7 +237,8 @@ Status SnapshotStore::publish(const SnapshotBoundary& b, bool automatic) try {
     if (!::mkdtemp(name.data())) return Status::Unavailable;
     const fs::path gen(name);
     const auto db = gen / "db";
-    auto status = machine_.createCheckpoint(b.index, db.string());
+    auto status = machine_.createCheckpoint(b.index, db.string(), &phases.verify_us);
+    phases.checkpoint_us = elapsed() - phases.verify_us;
     if (status != Status::Ok) return status;
 
     Manifest m;
@@ -239,11 +252,15 @@ Status SnapshotStore::publish(const SnapshotBoundary& b, bool automatic) try {
     m.set_config(b.config);
     m.set_prefix(b.prefix.data(), b.prefix.size());
     status = inventory(db, m, true);
+    phases.inventory_us = elapsed();
     if (status != Status::Ok) return status;
     if (!syncDir(db) || !syncDir(gen) || !syncDir(dir)) return Status::Unavailable;
     // 代内清单只标记自动生成的目录归属，唯一发布点仍是外层 MANIFEST。
     if (automatic && commit(gen, m) != Status::Ok) return Status::Unavailable;
-    return commit(dir, m);
+    status = commit(dir, m);
+    phases.manifest_us = elapsed();
+    if (timings) *timings = phases;
+    return status;
 } catch (const fs::filesystem_error&) {
     return Status::Unavailable;
 }
