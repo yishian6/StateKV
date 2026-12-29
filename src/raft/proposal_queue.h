@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -26,8 +27,8 @@ public:
     ProposalQueue(ServiceOptions limits, std::chrono::milliseconds timeout);
     ~ProposalQueue();
     Status submit(std::string command, CommandService::Completion callback);
-    bool take(Item& item);
-    /// 首条已由 take 取走。只取当前可合并的 FIFO 前缀，不等新请求，不释放额度。
+    bool take(Item& item, std::vector<Item>* extra = nullptr);
+    /// 仅供故障探针在取出首条后暂停消费者，再收集积压。
     std::vector<Item> drainAfter(const Item& first);
     void finish(Attempt id, const ApplyResult& result);
     /// 为已出队的请求绑定预提交位置。一个位置和一次尝试只能各绑定一次。
@@ -49,6 +50,7 @@ private:
         Position position{};
         std::optional<ApplyResult> applied{};
     };
+    void drainLocked(const Item& first, std::vector<Item>& extra);
     void expire();
     void complete(Attempt id, const ApplyResult& result, bool use_applied);
 
@@ -63,6 +65,7 @@ private:
     std::deque<Item> queue_;
     std::map<Attempt, Pending> pending_;
     std::map<Position, Attempt> positions_;
+    std::atomic<bool> has_positions_{false};
     std::thread timer_;
 };
 

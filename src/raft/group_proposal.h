@@ -19,7 +19,12 @@ struct AppendGroup {
 };
 inline thread_local AppendGroup* activeGroup = nullptr;
 
+// 压测包通过 LD_PRELOAD 提供计数器，普通服务端没有计数器依赖。
+extern "C" void statekv_count_proposal(std::size_t entries) __attribute__((weak));
+
+Status statusFromResultCode(nuraft::cmd_result_code code);
+
 /// 仅从单个提案工作线程调用。无可合并请求时返回 false，由调用者单条提交。
 bool tryGroupProposal(nuraft::raft_server& raft, const std::shared_ptr<ProposalQueue>& queue,
-                      const ProposalQueue::Item& first);
+                      const ProposalQueue::Item& first, std::vector<ProposalQueue::Item>& extra);
 }  // namespace statekv

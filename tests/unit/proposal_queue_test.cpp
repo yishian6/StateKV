@@ -3,11 +3,18 @@
 #include <future>
 #include <thread>
 #include <vector>
-#include "raft/proposal_queue.h"
+#include "raft/group_proposal.h"
 
 namespace {
 using namespace std::chrono_literals;
 using namespace statekv;
+
+TEST(ProposalQueue, ProposalErrorsPreserveRetryStatus) {
+    EXPECT_EQ(statusFromResultCode(nuraft::cmd_result_code::NOT_LEADER), Status::NotLeader);
+    EXPECT_EQ(statusFromResultCode(nuraft::cmd_result_code::TIMEOUT), Status::Timeout);
+    EXPECT_EQ(statusFromResultCode(nuraft::cmd_result_code::TERM_MISMATCH), Status::Unavailable);
+    EXPECT_EQ(statusFromResultCode(nuraft::cmd_result_code::OK), Status::Unavailable);
+}
 
 TEST(ProposalQueue, DrainOnlyTakesReadyPrefixAndRetainsQuota) {
     ProposalQueue queue({33, 33}, 5s);
@@ -32,14 +39,14 @@ TEST(ProposalQueue, DrainCountsEveryLengthPrefixAndNeverSkipsOversize) {
     for (std::size_t n : std::vector<std::size_t>{1, limit - 9, 2, limit - 9, limit, 1})
         ASSERT_EQ(queue.submit(std::string(n, 'x'), {}), Status::Ok);
     ProposalQueue::Item first;
-    ASSERT_TRUE(queue.take(first));
-    auto extra = queue.drainAfter(first);
+    std::vector<ProposalQueue::Item> extra;
+    ASSERT_TRUE(queue.take(first, &extra));
     ASSERT_EQ(extra.size(), 1u);
     EXPECT_EQ(extra.front().id, 2u);
     for (unsigned id = 3; id <= 6; ++id) {
-        ASSERT_TRUE(queue.take(first));
+        ASSERT_TRUE(queue.take(first, &extra));
         EXPECT_EQ(first.id, id);
-        EXPECT_TRUE(queue.drainAfter(first).empty());
+        EXPECT_TRUE(extra.empty());
     }
 }
 

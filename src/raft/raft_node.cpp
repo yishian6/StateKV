@@ -135,17 +135,6 @@ bool decodeApplyResult(const nuraft::buffer& buffer, ApplyResult& result) {
     return true;
 }
 
-Status statusFromResultCode(nuraft::cmd_result_code code) {
-    switch (code) {
-        case nuraft::cmd_result_code::NOT_LEADER:
-            return Status::NotLeader;
-        case nuraft::cmd_result_code::TIMEOUT:
-            return Status::Timeout;
-        default:
-            return Status::Unavailable;
-    }
-}
-
 class StateManager final : public nuraft::state_mgr {
 public:
     StateManager(std::int32_t id, std::string endpoint,
@@ -774,7 +763,7 @@ struct RaftNode::Impl {
         // 在 launcher 启动回调前发布队列。共享批必须与配置追加在主锁下串行。
         proposals = std::make_shared<ProposalQueue>(options.service_options, options.request_timeout);
         if (batch) state_machine->batch_queue = proposals;
-        if (shared) params.locking_method_type_ = nuraft::raft_params::single_mutex;
+        if (shared || options.single_mutex) params.locking_method_type_ = nuraft::raft_params::single_mutex;
         install->reserved = params.reserved_log_items_;
         params.use_new_joiner_type_ = true;
         nuraft::raft_server::init_options init_options;
@@ -922,6 +911,7 @@ struct RaftNode::Impl {
                 ApplyResult{statusFromResultCode(result->get_result_code()), {}, 0, 0});
             return;
         }
+        if (statekv_count_proposal) statekv_count_proposal(1);
         // when_ready 可能内联执行；只持有独立请求表，不捕获节点裸指针。
         result->when_ready(
             [table = proposals, id = item.id](
@@ -933,13 +923,20 @@ struct RaftNode::Impl {
 
     void run() {
         ProposalQueue::Item item;
-        while (proposals->take(item)) {
+        std::vector<ProposalQueue::Item> extra;
+        auto* batch = state_machine->batch_queue ? &extra : nullptr;
+#ifdef STATEKV_TEST_SMALL_SEGMENTS
+        batch = nullptr;  // 故障探针在取首条后控制取批时机。
+#endif
+        while (proposals->take(item, batch)) {
             if (fatal.load(std::memory_order_acquire)) {
                 proposals->finish(item.id, {Status::Unavailable, {}, 0, 0});
+                for (const auto& next : extra)
+                    proposals->finish(next.id, {Status::Unavailable, {}, 0, 0});
                 continue;
             }
             try {
-                if (state_machine->batch_queue && tryGroupProposal(*raft, proposals, item)) continue;
+                if (state_machine->batch_queue && tryGroupProposal(*raft, proposals, item, extra)) continue;
                 propose(item);
             } catch (const std::exception&) {
                 fatal.store(true, std::memory_order_release);

@@ -25,20 +25,28 @@ struct BatchCompletion {
 };
 }  // namespace
 
+Status statusFromResultCode(nuraft::cmd_result_code code) {
+    switch (code) {
+        case nuraft::cmd_result_code::NOT_LEADER:
+            return Status::NotLeader;
+        case nuraft::cmd_result_code::TIMEOUT:
+            return Status::Timeout;
+        default:
+            return Status::Unavailable;
+    }
+}
+
 bool tryGroupProposal(nuraft::raft_server& raft, const std::shared_ptr<ProposalQueue>& queue,
-                      const ProposalQueue::Item& first) {
+                      const ProposalQueue::Item& first, std::vector<ProposalQueue::Item>& extra) {
 #ifdef STATEKV_TEST_SMALL_SEGMENTS
     BatchProbe probe;
     if (!probe.prepare()) return false;
     const bool drain = probe.drain;
+    if (drain) extra = queue->drainAfter(first);
 #else
     constexpr bool drain = true;
 #endif
-    std::vector<ProposalQueue::Item> extra;
-    if (drain) {
-        extra = queue->drainAfter(first);
-        if (extra.empty()) return false;
-    }
+    if (drain && extra.empty()) return false;
     std::vector<nuraft::ptr<nuraft::buffer>> logs;
     const auto add = [&](const ProposalQueue::Item& item) {
         auto data = nuraft::buffer::alloc(sizeof(std::uint32_t) + item.command.size());
@@ -93,10 +101,11 @@ bool tryGroupProposal(nuraft::raft_server& raft, const std::shared_ptr<ProposalQ
             return response;
         }();
         if (!result || !result->get_accepted()) {
-            queue->finishBatch(batch->ids, result && result->get_result_code() ==
-                nuraft::cmd_result_code::NOT_LEADER ? Status::NotLeader : Status::Unavailable);
+            queue->finishBatch(batch->ids, result ? statusFromResultCode(result->get_result_code())
+                                                  : Status::Unavailable);
             return true;
         }
+        if (statekv_count_proposal) statekv_count_proposal(logs.size());
         // 每个提案线程只记录首次落盘，供部署时确认开关实际生效。
         static thread_local bool reported = false;
         if (!reported && logs.size() > 1 && drain) {
@@ -111,9 +120,10 @@ bool tryGroupProposal(nuraft::raft_server& raft, const std::shared_ptr<ProposalQ
         result->when_ready([queue, batch, mapped](
                 nuraft::cmd_result<nuraft::ptr<nuraft::buffer>>& response,
                 nuraft::ptr<std::exception>& error) {
+            const auto code = response.get_result_code();
             const bool ok = mapped && !error && response.get_accepted() &&
-                            response.get_result_code() == nuraft::cmd_result_code::OK;
-            queue->finishBatch(batch->ids, ok ? Status::Ok : Status::Unavailable);
+                            code == nuraft::cmd_result_code::OK;
+            queue->finishBatch(batch->ids, ok ? Status::Ok : statusFromResultCode(code));
         });
     } catch (...) {
         if (batch && !batch->ids.empty()) {
