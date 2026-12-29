@@ -1,4 +1,4 @@
-"""Portable four-way Put diagnostic. Run via the packaged run.sh."""
+"""Portable three-node diagnostics. Run via the packaged run.sh."""
 import csv
 import mmap
 import os
@@ -16,7 +16,7 @@ from report import resources
 from run import Cluster, info, read_json, save, us
 
 
-COUNTERS = struct.Struct("=36Q")
+COUNTERS = struct.Struct("=44Q")
 
 
 class Compare(Cluster):
@@ -30,19 +30,23 @@ class Compare(Cluster):
             args.append("--init")
         if self.mode == "group":
             args.append("--group-commit")
+        if self.mode.startswith("apply"):
+            args.extend(["--apply-batch", self.mode[5:]])
         if self.mode == "single":
             args.append("--single-mutex")
         count = self.root / f"{self.log.stem}-{i}.count"
         count.write_bytes(bytes(COUNTERS.size))
         env = dict(os.environ, LD_PRELOAD=str(Path("lib/count.so").resolve()),
                    SKV_SYNC_COUNT=str(count))
+        if self.mode == "trace":
+            env["SKV_WRITE_TRACE"] = str(count.with_suffix(".events"))
         with self.log.open("ab") as log:
             self.nodes[i] = subprocess.Popen(args, stdout=log, stderr=log, env=env)
 
     def command(self, out, workload, clients, primary, warm, duration):
         self.primary = primary
         self.samples = []
-        if workload == "put":
+        if workload in ("put", "mixed"):
             warm, duration = (1, 3) if self.smoke else (10, 80)
         self.duration = duration
         self.clock = out / "clock"
@@ -70,7 +74,13 @@ class Compare(Cluster):
         elections = sum(start <= int(t) < end for t in
                         re.findall(r"raft_role us=(\d+) node=\d+ role=leader ", log))
         path = self.root / f"{name}-{self.primary}.count"
-        _, begin, stop, syncs, *batches = COUNTERS.unpack(path.read_bytes())
+        _, begin, stop, syncs, *counts = COUNTERS.unpack(path.read_bytes())
+        batches, applied = counts[:32], counts[32:]
+        apply_hist = {size: n for size, n in enumerate(applied, 1) if n}
+        if self.mode.startswith("apply"):
+            if not apply_hist or max(apply_hist) > int(self.mode[5:]):
+                raise RuntimeError(f"{name}: invalid application batch histogram")
+            print(name, "application batches", apply_hist, flush=True)
         if (begin, stop) != (start, end) or not syncs:
             raise RuntimeError(f"{name}: invalid WAL sync window")
         rate = syncs / self.duration
@@ -79,16 +89,18 @@ class Compare(Cluster):
             raise RuntimeError(f"{name}: missing proposal instrumentation")
         histogram = {size: count for size, count in enumerate(batches, 1) if count}
         save(out / "sync.json", dict(initial_leader=self.primary, samples=self.samples,
-             start_us=start, end_us=end, syncs=syncs, batches=histogram, accepted=requests))
+             start_us=start, end_us=end, syncs=syncs, applied=apply_hist, batches=histogram, accepted=requests))
         grouped = mean = "—"
-        if requests and not elections:
-            grouped = f"{1 - batches[0] / requests:.2%}"
-            mean = f"{requests / sum(batches):.3f}"
-        if self.mode in ("m5c", "m5d"):
+        display = apply_hist if self.mode.startswith("apply") else histogram
+        if display and not elections:
+            entries = sum(size * count for size, count in display.items())
+            grouped = f"{1 - display.get(1, 0) / entries:.2%}"
+            mean = f"{entries / sum(display.values()):.3f}"
+        if self.mode.startswith("apply") or self.mode in ("m5c", "m5d", "trace", "control"):
             snapshot_report(out, log, self.primary, start, end, elections)
         cpu = resources(out, s, os.sysconf("SC_CLK_TCK"))[0]
         latency = s["put_ok"]
-        if latency["count"] + s["failed"] != s["started"]:
+        if latency["count"] + s["get_ok"]["count"] + s["failed"] != s["started"]:
             raise RuntimeError(f"{name}: request counts disagree")
         with (self.root / "report.md").open("a") as f:
             print(f'|{name}|{s["qps"]:.1f}|{latency["p99"]/1000:.3f}|'
@@ -135,6 +147,9 @@ def main():
     root.mkdir(parents=True)
     smoke = sys.argv[2] == "smoke"
     snapshot = sys.argv[2] == "snapshot"
+    profile = sys.argv[2] in ("profile", "profile-smoke")
+    apply = sys.argv[2] in ("apply", "apply-smoke")
+    smoke = smoke or sys.argv[2] in ("profile-smoke", "apply-smoke")
     build = Path("build/release").resolve()
     if snapshot and not (build / "statekv-server-m5c").is_file():
         raise RuntimeError("snapshot comparison requires the M5-C baseline binary")
@@ -153,21 +168,32 @@ def main():
         clients_list = [32] * 3
         header = "快照 Put-32 对照"
         description = "m5c 和 m5d 均使用默认逐条同步。每轮 snapshot.json 含快照阶段中位数和低吞吐秒。"
+    if profile or apply:
+        modes = ["control", "trace"]
+        clients_list = [8, 32, 32]
+        header = "单条提案分段计时"
+        description = "control 关闭采集，trace 开启采集。混合流量约 80% Get，表中延迟仅统计 Put。"
+    if apply:
+        modes = ["apply1", "apply4", "apply8"]
+        header = "状态机批量应用对照"
+        description = "仅改变应用批上限。应用批次分布见 sync.json 的 applied。混合负载延迟仅统计 Put。"
     (root / "report.md").write_text(f"""# StateKV {header}
 
 {Path("REVISION").read_text().strip()}
 
 单机三进程，共盘回环。{description}
 CPU 为三节点合计，单核 100%。同步速率按完整采样窗计算，统计初始主节点 WAL 段成功 fdatasync。
-换主列为采样期间成为主节点的日志数。发生换主时同步速率不可用于比较。合批占比按采样窗内初始主节点受理的请求数计算，均批大小含单条。M4 无批次插桩。诊断插桩有开销。
+换主列为采样期间成为主节点的日志数。发生换主时同步速率不可用于比较。合批占比按采样窗内初始主节点{"应用的业务日志数" if apply else "受理的请求数"}计算，均批大小含单条。M4 无批次插桩。诊断插桩有开销。
 
-|轮次|成功 QPS|P99 ms|P99.9 ms|失败/发起|未知|CPU %|同步/秒|换主|合批占比|均批大小|
+|轮次|成功 QPS|P99 ms|P99.9 ms|失败/发起|未知|CPU %|同步/秒|换主|{"应用" if apply else "提案"}合批占比|均批大小|
 |---|---|---|---|---|---|---|---|---|---|---|
 """)
     cluster = Compare(build, root, smoke)
     try:
         if snapshot:
             cluster.mode = "m5c"
+        if profile or apply:
+            cluster.mode = "apply1" if apply else "control"
         cluster.prepare(None)
         for index, clients in enumerate(clients_list):
             offset = index % len(modes)
@@ -176,7 +202,10 @@ CPU 为三节点合计，单核 100%。同步速率按完整采样窗计算，�
                 name = f"{mode}-{clients}"
                 if snapshot:
                     name += f"-{index + 1}"
-                cluster.run(name, "put", clients)
+                workload = "mixed" if (profile or apply) and index == 2 else "put"
+                if profile or apply:
+                    name = f"{mode}-{workload}-{clients}"
+                cluster.run(name, workload, clients)
                 cluster.summarize(name)
     finally:
         cluster.stop()

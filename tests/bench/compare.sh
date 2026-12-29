@@ -12,12 +12,21 @@ for b in build/release/statekv-* build/release/tests/{bench/*,cluster/*} lib/cou
 done
 mode=${1:-check}
 case "$mode" in
-  check|quick|snapshot) count=${2-8};;
-  smoke) count=${2-2};;
-  *) echo "bash run.sh check|smoke|quick|snapshot [CPU数量]"; exit 2;;
+  check|quick|snapshot|profile|apply) count=${2-8};;
+  smoke|profile-smoke|apply-smoke) count=${2-2};;
+  *) echo "bash run.sh check|smoke|quick|snapshot|profile|profile-smoke|apply|apply-smoke [CPU数量]"; exit 2;;
 esac
 (( $# <= 2 )) || exit 2
-[[ $count =~ ^[1-9][0-9]{0,5}$ ]] || usage
+[[ $count =~ ^[1-9][0-9]{0,5}$ ]] || { echo "CPU 数量必须为正整数" >&2; exit 2; }
+case "$mode" in
+  apply*) required=STATEKV_BATCH_APPLY=ON;;
+  profile*) required=STATEKV_WRITE_TRACE=ON;;
+  *) required=;;
+esac
+if [[ -n "$required" ]] && ! grep -Fxq "$required" REVISION; then
+  echo "当前压测包缺少 $required" >&2
+  exit 2
+fi
 cpus=$(python3 -B - "$count" <<'PYCPU'
 import os, sys
 from pathlib import Path
@@ -51,6 +60,9 @@ out="results/$1-$(date +%Y%m%d-%H%M%S)"
 mkdir -p results
 echo "$out"
 taskset -c "$cpus" nice -n 10 python3 -B tests/bench/compare.py "$out" "$mode" 2>&1 | tee "$out.log"
+if [[ "$mode" == profile* ]]; then
+  taskset -c "$cpus" nice -n 10 python3 -B tests/bench/write_trace.py "$out" | tee -a "$out.log"
+fi
 echo "$out/report.md"
 tar -czf "$out.tar.gz" --exclude="$out/baseline" "$out" "$out.log"
 echo "回传结果 $out.tar.gz"
