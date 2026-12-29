@@ -7,6 +7,8 @@
 #include "group_proposal.h"
 
 #include <cstddef>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <cstdint>
 #include <vector>
@@ -203,9 +205,17 @@ void DiskLogStore::compact_async(nuraft::ulong last,
         std::lock_guard<std::mutex> lock(mutex_);
         if (prepare_compaction_ && last && last < next_slot()) {
             if (last >= start_index()) {
+                const auto start = std::chrono::steady_clock::now();
                 const auto status = prepare_compaction_(*wal_, last);
                 if (status != Status::StaleRequest) {
+                    const auto prepared = std::chrono::steady_clock::now();
                     require(status == Status::Ok && wal_->compact(last) == Status::Ok);
+                    const auto done_at = std::chrono::steady_clock::now();
+                    using Micros = std::chrono::microseconds;
+                    std::fprintf(stderr, "raft_compact through=%llu prepare_us=%lld rewrite_us=%lld\n",
+                        static_cast<unsigned long long>(last),
+                        static_cast<long long>(std::chrono::duration_cast<Micros>(prepared - start).count()),
+                        static_cast<long long>(std::chrono::duration_cast<Micros>(done_at - prepared).count()));
                     success = true;
                 }
             } else {

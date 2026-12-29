@@ -508,6 +508,8 @@ public:
         nuraft::ptr<std::exception> error;
         using Clock = std::chrono::steady_clock;
         const auto started = Clock::now();
+        SnapshotTimings phases;
+        Clock::duration sender_time{};
         const auto config = s.get_last_config();
         const Index index = s.get_last_log_idx();
         auto snapshots = install_->snapshots();
@@ -521,9 +523,11 @@ public:
             SnapshotBoundary b{index, s.get_last_log_term(), config->get_log_idx(),
                 std::string(reinterpret_cast<const char*>(bytes->data_begin()), bytes->size()),
                 machine_.appliedPrefix()};
-            const auto status = snapshots.publish(b, true);
+            const auto status = snapshots.publish(b, true, &phases);
             if (status == Status::Ok) {
+                const auto sender_start = Clock::now();
                 auto sender = SnapshotStream::sender(snapshots);
+                sender_time = Clock::now() - sender_start;
                 if (sender.status() != Status::Ok) std::_Exit(EXIT_FAILURE);
                 setSnapshot(nuraft::cs_new<nuraft::snapshot>(index, b.term, config),
                             std::move(sender).value());
@@ -542,10 +546,15 @@ public:
         const auto micros = [](auto d) {
             return static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(d).count());
         };
-        std::fprintf(stderr, "raft_snapshot us=%lld node=%u index=%llu ok=%d publish_us=%lld callback_us=%lld\n",
+        std::fprintf(stderr, "raft_snapshot us=%lld node=%u index=%llu ok=%d publish_us=%lld callback_us=%lld "
+                     "previous_us=%lld checkpoint_us=%lld verify_us=%lld inventory_us=%lld "
+                     "manifest_us=%lld sender_us=%lld\n",
                      micros(started.time_since_epoch()), static_cast<unsigned>(install_->nodeId()),
                      static_cast<unsigned long long>(index), success, micros(published - started),
-                     micros(done - published));
+                     micros(done - published), static_cast<long long>(phases.previous_us),
+                     static_cast<long long>(phases.checkpoint_us), static_cast<long long>(phases.verify_us),
+                     static_cast<long long>(phases.inventory_us), static_cast<long long>(phases.manifest_us),
+                     micros(sender_time));
         if (success && source_.collect(snapshots) != Status::Ok)
             std::cerr << "snapshot cleanup deferred at " << index << std::endl;
     }

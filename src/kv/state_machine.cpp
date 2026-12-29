@@ -6,6 +6,7 @@
 #include "statekv/kv/state_machine.h"
 
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <cstdint>
 #include <limits>
@@ -368,7 +369,8 @@ StatusOr<std::unique_ptr<KVStateMachine>> KVStateMachine::open(Options options) 
     return StatusOr<std::unique_ptr<KVStateMachine>>(std::move(machine));
 }
 
-Status KVStateMachine::createCheckpoint(Index expected, const std::string& path) {
+Status KVStateMachine::createCheckpoint(Index expected, const std::string& path,
+                                        std::int64_t* verification_us) {
     if (expected == 0 || path.empty() || path.front() != '/' ||
         path.find('\0') != std::string::npos) {
         return Status::InvalidRequest;
@@ -382,7 +384,13 @@ Status KVStateMachine::createCheckpoint(Index expected, const std::string& path)
     const auto saved = checkpoint->CreateCheckpoint(path);
     if (!saved.ok()) return checkpointFailure(saved);
 
-    return verifyCheckpoint(path, expected, prefix_);
+    const auto start = std::chrono::steady_clock::now();
+    const auto status = verifyCheckpoint(path, expected, prefix_);
+    if (verification_us) {
+        *verification_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start).count();
+    }
+    return status;
 }
 
 static Status verifyCopy(const std::string& path, Index expected,

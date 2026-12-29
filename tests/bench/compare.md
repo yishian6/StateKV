@@ -15,3 +15,9 @@ quick 预计 20–35 分钟。修复版 M4 预填充 10 万键并核对三副本
 每轮 sync.json 保存采样窗内初始主节点 WAL 同步次数及受理批大小分布。大小 1 表示单条，M4 无批次计数。换主轮次不可用于比较。
 
 完成后查看 results/quick-*/report.md，回传对应 quick-*.tar.gz 即可。结果包包含机器信息、配置、命令参数、服务日志、各轮计数和直方图，不含预填充数据库。
+
+## M5-D 快照对照
+
+包含 statekv-server-m5c 的双版本包支持 `bash run.sh snapshot 8`。同一份 M5-C 预填充的 10 万键基线，M5-C 和 M5-D 各跑三轮 Put-32，交替先后顺序，每轮预热 10 秒采样 80 秒。仅使用默认逐条同步。约需 12–20 分钟。检查 report.md 中的失败、换主、P99.9 和低吞吐秒。换主或没有快照的轮次不用于快照收益判断。
+
+各轮 snapshot.json 保存初始主节点采样内开始的快照、各阶段中位数和低吞吐秒。重叠计算包含从预热跨入采样的快照。M5-D 的 previous_us 包含旧代校验，checkpoint_us 包含目录准备及 Checkpoint 创建，verify_us 为新副本只读校验，inventory_us 包含文件清点、CRC 和文件同步，manifest_us 包含目录同步及清单发布，sender_us 包含发送端打开和复核。上述阶段位于 publish_us 内。callback_us 包含压缩，三节点日志中的 raft_compact 另记边界准备与 WAL 重写耗时。

@@ -12,9 +12,9 @@ for b in build/release/statekv-* build/release/tests/{bench/*,cluster/*} lib/cou
 done
 mode=${1:-check}
 case "$mode" in
-  check|quick) count=${2-8};;
+  check|quick|snapshot) count=${2-8};;
   smoke) count=${2-2};;
-  *) echo "bash run.sh check|smoke|quick [CPU数量]"; exit 2;;
+  *) echo "bash run.sh check|smoke|quick|snapshot [CPU数量]"; exit 2;;
 esac
 (( $# <= 2 )) || exit 2
 [[ $count =~ ^[1-9][0-9]{0,5}$ ]] || usage

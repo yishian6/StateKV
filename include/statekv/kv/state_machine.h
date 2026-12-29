@@ -103,12 +103,14 @@ public:
     /**
      * @brief 在非零且等于当前已应用索引的边界生成并校验本地副本。
      * @param path 调用方独占的全新绝对路径，父目录须已存在。
+     * @param verification_us 可选输出，记录只读校验耗时（微秒）。
      * @note 由状态机所有者与 apply、advanceAppliedIndex 串行调用。该操作同步刷盘，
      *       不发布快照、不推进进度。失败后不得使用残留目录。
      * @return InvalidRequest 表示参数非法，Conflict 表示进度不符，
      *         Unavailable 表示存储操作失败，Corruption 表示副本校验失败。
      */
-    Status createCheckpoint(Index expected, const std::string& path);
+    Status createCheckpoint(Index expected, const std::string& path,
+                            std::int64_t* verification_us = nullptr);
 
     /// 在独立接收目录只读核验来源身份，不访问运行中的状态机。
     static Status verifyIncomingCheckpoint(const Options& source, Index expected,

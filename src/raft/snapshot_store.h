@@ -6,6 +6,14 @@ namespace statekv {
 
 namespace v4 { class SnapshotManifest; }
 
+struct SnapshotTimings {
+    std::int64_t previous_us = 0;
+    std::int64_t checkpoint_us = 0;
+    std::int64_t verify_us = 0;
+    std::int64_t inventory_us = 0;
+    std::int64_t manifest_us = 0;
+};
+
 struct SnapshotBoundary {
     Index index = 0;
     Term term = 0;
@@ -25,7 +33,8 @@ public:
     Status retire(const std::string& generation) const;
     // 仅允许在完成恢复校验且网络尚未启动时调用，此时没有发送会话。
     Status collectOnStartup() const;
-    Status publish(const SnapshotBoundary& boundary, bool automatic = false);
+    Status publish(const SnapshotBoundary& boundary, bool automatic = false,
+                   SnapshotTimings* timings = nullptr);
     // NotFound 仅表示没有正式清单，已发布的文件缺失必须报错。
     StatusOr<SnapshotBoundary> loadLatest() const;
 
