@@ -12,10 +12,10 @@
 #include <sys/stat.h>
 #include <time.h>
 
-// 与 compare.py 共用 44 个 uint64_t。前四项为累计同步、起止时间、窗口同步。
+// 与 compare.py 共用 52 个 uint64_t。前四项为累计同步、起止时间、窗口同步。
 struct metrics {
     uint64_t total, start_us, end_us, syncs;
-    uint64_t batches[32], applied[8];
+    uint64_t batches[32], applied[16];
 };
 static struct metrics *counter;
 static int (*sync_fd)(int);
@@ -48,7 +48,7 @@ void statekv_count_proposal(size_t entries) {
 }
 
 void statekv_count_apply(size_t entries) {
-    if (!counter || !entries || entries > 8) _exit(97);
+    if (!counter || !entries || entries > 16) _exit(97);
     if (measuring()) __atomic_fetch_add(&counter->applied[entries - 1], 1, __ATOMIC_RELAXED);
 }
 

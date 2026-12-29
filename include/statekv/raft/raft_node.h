@@ -39,6 +39,9 @@ struct RaftNodeOptions {
     bool single_mutex = false;
     /// 仅合并已提交的连续业务日志，1 保持逐条应用。
     std::size_t apply_batch = 1;
+
+    /// 检查当前构建支持的应用上限，未启用 NuRaft 扩展时仅接受 1。
+    static bool supportsApplyBatch(std::size_t limit) noexcept;
 };
 
 /**

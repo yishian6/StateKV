@@ -33,7 +33,7 @@ void handleSignal(int) { stop_requested = 1; }
 void printUsage(const char* program) {
     std::cerr << "usage: " << program << " --config FILE --node ID [--group-commit] [--single-mutex]"
 #ifdef STATEKV_BATCH_APPLY
-              << " [--apply-batch 1|4|8]"
+              << " [--apply-batch 1|4|8|16]"
 #endif
               << " [--init | --checkpoint-only]\n";
 }
@@ -60,7 +60,7 @@ int main(int argc, char** argv) {
             const auto end = token.data() + token.size();
             const auto parsed = std::from_chars(token.data(), end, apply_batch);
             if (parsed.ec != std::errc{} || parsed.ptr != end ||
-                (apply_batch != 1 && apply_batch != 4 && apply_batch != 8)) {
+                !statekv::RaftNodeOptions::supportsApplyBatch(apply_batch)) {
                 printUsage(argv[0]);
                 return 2;
             }

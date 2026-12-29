@@ -108,7 +108,7 @@ cmake --build build/apply -j2
 ctest --test-dir build/apply -R '^statekv_apply_' --no-tests=error --output-on-failure
 ```
 
-用 `build/apply/statekv-server` 启动节点，并在原启动参数后加 `--apply-batch 4` 或 `--apply-batch 8`。数字表示单批上限。省略该参数或设为 `1` 即恢复逐条应用。批次不跨越配置项，自动快照在批末检查。建议先在目标环境[对比吞吐和尾延迟](tests/bench/compare.md#三节点批量应用对照)。
+用 `build/apply/statekv-server` 启动节点，并在原启动参数后加 `--apply-batch 8`。可选上限为 4、8、16 条。高并发下可对照 `--group-commit --apply-batch 8` 和 `--group-commit --apply-batch 16`。省略该参数或设为 `1` 即恢复逐条应用。批次不跨越配置项，自动快照在批末检查。建议先在目标环境[对比吞吐和尾延迟](tests/bench/compare.md#三节点批量应用对照)。
 
 ## 测试
 

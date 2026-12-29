@@ -574,7 +574,10 @@ TEST(StateMachineBatch, MatchesSequentialAndRestarts) {
         MakeCommand(Command::OP_CAS, "k", "b", "c", 3, 1),
         MakeCommand(Command::OP_GET, "k"), MakeCommand(Command::OP_DELETE, "k", "", "c", 4),
         MakeCommand(Command::OP_GET, "k"), MakeCommand(Command::OP_PUT, "k", "x", "d", 1),
-        put, MakeCommand(Command::OP_CAS, "k", "z", "c", 5, 0)};
+        put, MakeCommand(Command::OP_CAS, "k", "z", "c", 5, 0),
+        MakeCommand(Command::OP_GET, "k"), MakeCommand(Command::OP_PUT, "k", "y", "c", 6),
+        MakeCommand(Command::OP_GET, "k"), MakeCommand(Command::OP_CAS, "k", "x", "c", 7, 14)};
+    ASSERT_EQ(commands.size(), 16U);
     std::vector<KVStateMachine::Committed> batch;
     std::vector<ApplyResult> expected;
     for (const auto& command : commands) {
@@ -594,9 +597,9 @@ TEST(StateMachineBatch, MatchesSequentialAndRestarts) {
     grouped.reset();
     grouped = Open(dir.path() + "/group", 1);
     EXPECT_EQ(grouped->appliedPrefix(), single->appliedPrefix());
-    EXPECT_EQ(grouped->appliedIndex(), 12U);
-    EXPECT_EQ(Apply(*grouped, 13, commands.back()).revision, 12U);
-    EXPECT_EQ(Apply(*grouped, 14, MakeCommand(Command::OP_GET, "k")).value, "z");
+    EXPECT_EQ(grouped->appliedIndex(), 16U);
+    EXPECT_EQ(Apply(*grouped, 17, commands.back()).revision, 16U);
+    EXPECT_EQ(Apply(*grouped, 18, MakeCommand(Command::OP_GET, "k")).value, "x");
 }
 
 TEST(StateMachineBatch, RejectsEntireBatchBeforePublishing) {

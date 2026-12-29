@@ -657,6 +657,15 @@ private:
 
 }  // namespace
 
+bool RaftNodeOptions::supportsApplyBatch(std::size_t limit) noexcept {
+#ifdef STATEKV_BATCH_APPLY
+    static_assert(KVStateMachine::kMaxApplyBatch >= 16);
+    return limit == 1 || limit == 4 || limit == 8 || limit == 16;
+#else
+    return limit == 1;
+#endif
+}
+
 struct RaftNode::Impl {
     RaftNodeOptions options;
     KVStateMachine& machine;
@@ -694,11 +703,7 @@ struct RaftNode::Impl {
     }
 
     Status validate() const {
-        if (options.apply_batch != 1
-#ifdef STATEKV_BATCH_APPLY
-            && options.apply_batch != 4 && options.apply_batch != 8
-#endif
-        ) return Status::InvalidRequest;
+        if (!RaftNodeOptions::supportsApplyBatch(options.apply_batch)) return Status::InvalidRequest;
         if (options.data_dir.empty() || options.cluster_id.empty() ||
             options.members.size() != 3 || options.request_timeout.count() <= 0 ||
             options.node_id == 0 || findMember(options.node_id) == nullptr ||

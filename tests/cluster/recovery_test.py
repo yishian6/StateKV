@@ -12,7 +12,7 @@ from pathlib import Path
 from cluster_test import drop_reply, free_ports, wait_tcp, write_config
 
 server, cli, scenario = sys.argv[1:4]
-apply_batch = sys.argv[-1] == "--apply-batch"
+apply_batch = sys.argv[-1] if sys.argv[-2] == "--apply-batch" else None
 root = Path(tempfile.mkdtemp(prefix="skv-" + scenario + "-"))
 ports = free_ports()
 config = write_config(root, ports)
@@ -24,7 +24,7 @@ def start(i, wait=True, init=False):
     with (root / f"{i}.log").open("ab") as log:
         nodes[i] = subprocess.Popen(
             [server, "--config", config, "--node", str(i)] + (["--init"] if init else [])
-            + (["--apply-batch", "8"] if apply_batch else []), stdout=log, stderr=log,
+            + (["--apply-batch", apply_batch] if apply_batch else []), stdout=log, stderr=log,
             env=dict(os.environ, SKV_FAULT="batch" if batch_fault_mode else scenario,
                      SKV_BATCH_FAULT=scenario if batch_fault_mode or scenario == "single_slow" else "",
                      SKV_TRIGGER=str(root / str(i))))

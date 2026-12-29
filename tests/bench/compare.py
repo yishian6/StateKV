@@ -16,7 +16,7 @@ from report import resources
 from run import Cluster, info, read_json, save, us
 
 
-COUNTERS = struct.Struct("=44Q")
+COUNTERS = struct.Struct("=52Q")
 
 
 class Compare(Cluster):
