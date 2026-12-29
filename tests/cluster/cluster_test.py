@@ -85,7 +85,7 @@ def drop_reply(cli, config_path, ports, leader, args):
             out, err = client.communicate(timeout=5)
             assert client.returncode == 1 and not out and "request failed" in err, (out, err)
 
-def run(server, cli, directory):
+def run(server, cli, directory, group_commit=False):
     ports = free_ports()
     config_path = write_config(directory, ports)
     nodes = {}
@@ -94,7 +94,8 @@ def run(server, cli, directory):
         log_path = directory / f"node{node}.log"
         with log_path.open("ab") as log:
             return subprocess.Popen(
-                [server, "--config", str(config_path), "--node", str(node)] + (["--init"] if init else []),
+                [server, "--config", str(config_path), "--node", str(node)]
+                + (["--group-commit"] if group_commit else []) + (["--init"] if init else []),
                 stdout=log,
                 stderr=subprocess.STDOUT,
             )
@@ -345,7 +346,7 @@ def run(server, cli, directory):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        raise SystemExit("usage: cluster_test.py SERVER CLI")
+    if sys.argv[3:] not in ([], ["--group-commit"]) or len(sys.argv) < 3:
+        raise SystemExit("usage: cluster_test.py SERVER CLI [--group-commit]")
     with tempfile.TemporaryDirectory(prefix="statekv-cluster-") as temp:
-        run(sys.argv[1], sys.argv[2], Path(temp))
+        run(sys.argv[1], sys.argv[2], Path(temp), len(sys.argv) == 4)

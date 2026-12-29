@@ -1,6 +1,7 @@
 find_package(hdr_histogram 0.11.8 EXACT CONFIG REQUIRED PATHS "${STATEKV_DEPS}" NO_DEFAULT_PATH)
 add_library(bench_metrics INTERFACE)
 target_include_directories(bench_metrics INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(bench_metrics SYSTEM INTERFACE "${STATEKV_DEPS}/include")
 target_link_libraries(bench_metrics INTERFACE hdr_histogram::hdr_histogram_static z)
 if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
     add_executable(kv_bench ${PROJECT_SOURCE_DIR}/apps/kv_bench.cpp)
@@ -25,3 +26,10 @@ endif()
 
 add_executable(statekv_bench_progress progress.cpp)
 target_link_libraries(statekv_bench_progress PRIVATE statekv_proto RocksDB::rocksdb)
+
+# 只在独立 Release 基准中包裹真实 fdatasync，不改变生产 WAL。
+if(CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo)$")
+    add_executable(wal_bench wal_bench.cpp)
+    target_link_libraries(wal_bench PRIVATE statekv_wal bench_metrics)
+    target_link_options(wal_bench PRIVATE -Wl,--wrap=fdatasync)
+endif()

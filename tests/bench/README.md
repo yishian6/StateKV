@@ -27,7 +27,7 @@ python3 -B tests/bench/report.py build/b2-full
 
 - 首次引导后用 16 个独立客户端写入 10 万个 16 B 键。值由固定种子生成，256 B。正常停机后保存三节点目录，每轮复制同一份基线到 live。每轮结束清理本轮 live，保留原始基线、配置和日志。启动检查三端口、日志读和主节点稳定性，不清空 OS 缓存。
 - 同步分段 WAL、同步状态库、日志读、自动快照均保持开启。纯 Put 和纯 Get 各跑 1、8、32 并发，另跑 32 并发混合负载，Get 概率 80%。各组交替运行三轮，每轮预热 30 秒，采样 120 秒。
-- 每个客户端使用一个同步调用线程，`--threads` 控制 brpc 的 bthread 并发度。每次请求的总预算 2000 ms，最多额外尝试 2 次。重试复用完全相同的请求。最终失败的写序列停用，后续使用新的客户端身份，避免未知结果导致跳号。服务端去重身份数量受 1024 上限约束。
+- 每个客户端使用一个同步调用线程，`--threads` 控制 brpc 的 bthread 并发度。每次请求的总预算 2000 ms，最多额外尝试 2 次。重试复用完全相同的请求。遇到 NOT_LEADER 时，未访问过的有效提示可直接跟进。缺失、越界或循环提示触发轮询和退避，默认两次重试分别最多等待 5 ms 和 10 ms，计入总预算。错误明细记录 leader_hint。跨版本比较时应核对客户端哈希，避免将退避导致的失败次数变化归因于服务端。最终失败的写序列停用，后续使用新的客户端身份，避免未知结果导致跳号。服务端去重身份数量受 1024 上限约束。
 - 故障实验五轮，每轮单写客户端完成请求后停 20 ms，稳定运行 60 秒后强杀 Leader，继续发压至第 181 秒，再重启原 Leader。故障时的每次写使用不同的键。读回所有已确认写的值和版本，再正常停机比对三副本。控制进程的探测耗时包含 RPC 及探测间隔，不代表 NuRaft 内部选举耗时。校验阶段的读不计入压测速率。
 - 短跑只预填 1500 个键并运行一次混合负载和一次故障实验。只验证工具链。
 - 控制程序使用 Linux 单调时钟。每轮独立保存 config.json、summary.json、timeline.csv、latency.hdr、errors.jsonl、resources.csv。故障实验另外保存 events.csv、confirmed.csv、verification 和 replicas.txt。confirmed.csv 用空格分隔键编号、版本、完成时刻（微秒）及节点编号。主目录 host.jsonl 保存设备和回环接口的原始计数。热身阶段错误也会记录，按 clock 中的采样起点过滤。
@@ -46,3 +46,31 @@ build/release/tests/bench/kv_bench \
   --warmup-sec=30 --duration-sec=120 --deadline-ms=2000 \
   --max-retries=2 --output=build/b2-single
 ```
+
+## 独立 WAL 组提交实验
+
+`wal_bench` 只依赖自研 WAL 和基准统计库。适用于 Release 或 RelWithDebInfo。生产节点仍调用单条同步追加。以下命令在仓库根目录执行，输出目录必须尚不存在。
+
+```bash
+export PYTHONPATH="$PWD/.tools" PATH="$PWD/.tools/bin:$PATH"
+cmake --preset release -DSTATEKV_BUILD_BENCH=ON
+cmake --build --preset release --target wal_bench statekv_wal_tests statekv_wal_fault_tests -j2
+ctest --preset release -R '^statekv_wal' --output-on-failure --no-tests=error
+out=$(mktemp -d build/wal-bench-XXXXXX)
+for i in 1 2 3; do
+  build/release/tests/bench/wal_bench "$out/run-$i" 1024 > "$out/$i.csv" || break
+done
+```
+
+每轮以相同顺序写入三份独立 WAL，载荷 256 B，单生产者保持最多 32 个未完成请求。唯一变量为每批条数上限 1、8、32。三组共用相同队列，1 条组立即封批。每组结束后重新打开并核对日志条数和所有载荷，退出码为零才采信结果。
+
+- `syncs` 通过链接器包装计数实际成功的 fdatasync，保留真实刷盘。其耗时不包含段切换时额外的 fsync。吞吐分母含提交和等待，不含建库、关闭及重开校验。
+- `observed_*` 是从提交到生产者按序取回结果的耗时，包含排队、凑批、IO 和调度。单位为微秒。不能直接当作单次刷盘耗时或集群 RPC 延迟。
+- `GroupCommitWriter` 独占一个 WAL，等待队列最多 128 条、载荷合计 1 MiB。单批最多 32 条、载荷合计 256 KiB。200 微秒从最早请求入队起算，只约束主动凑批，低负载无需下一条请求唤醒。关闭时停止接入并排空。
+- 同段记录共享数据同步，封口前先同步旧段。每条记录仍有独立索引和 CRC。跨段失败后可能恢复出完整前缀，失败批次不会返回成功索引。不要将本实验视作 NuRaft 复制或多数派确认的证明。
+
+## M5 快速对照包
+
+在仓库根目录用最新 Release 构建（含 bench）执行 `bash tests/bench/package_compare.sh`。打包机需要 gcc、strip、patchelf 和已解压的 M4 修复版运行包（默认 `build/archives/m4/statekv-m46-recheck`，也可用首个参数指定）。历史包保存在本地 M4 归档，未纳入 Git。请先核对归档和构建版本，脚本直接使用 build/release 现有产物。
+
+上传 `build/dist/statekv-m5-compare.tar.gz` 和同名 .sha256 文件。服务器无需编译。用法见 [快速对照](compare.md)。仅在诊断包的服务端进程加载 WAL 同步计数库，常规构建和原 B2 流程不受影响。

@@ -6,6 +6,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
+#include <future>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -20,6 +22,7 @@
 #include "statekv/common/crc32c.h"
 #include "support/temp_dir.h"
 #include "wal/segmented_wal.h"
+#include "wal/group_commit.h"
 
 namespace {
 
@@ -514,3 +517,176 @@ TEST(SegmentedWalTest, RejectsOutOfRangeAndIdentityErrors) {
 }
 
 }  // namespace
+
+namespace {
+TEST(WalBatch, ReadersSeeOnlyPublishedBatchesAcrossGenerationChanges) {
+    TempDir root;
+    auto wal = OpenWal(root.path(), 110);
+    std::atomic<bool> stop{false};
+    std::promise<void> started;
+    auto reader = std::async(std::launch::async, [&] {
+        started.set_value();
+        do {
+            // 批次和替换均为三条，压缩每次只移除整批。各次查询可以跨代。
+            if (wal->nextIndex() % 3 != 1 || wal->startIndex() % 3 != 1) return false;
+            const auto term = wal->termAt(wal->nextIndex() - 1);
+            if (term.status() != Status::Ok && term.status() != Status::NotFound) return false;
+        } while (!stop.load());
+        return true;
+    });
+    started.get_future().wait();
+    for (Index i = 0; i < 8; ++i) {
+        const std::vector<WalEntry> batch(3, MakeEntry(i + 1, "published"));
+        EXPECT_EQ(wal->appendBatch(batch).status(), Status::Ok);
+        EXPECT_EQ(wal->replaceSuffix(3 * i + 1, batch), Status::Ok);
+        if (i) { EXPECT_EQ(wal->compact(3 * i), Status::Ok); }
+    }
+    stop.store(true);
+    EXPECT_TRUE(reader.get());
+    EXPECT_EQ(wal->nextIndex(), 25u);
+}
+
+TEST(WalBatch, RolloverAndReopen) {
+    TempDir root;
+    auto wal = OpenWal(root.path(), 110);
+    ASSERT_EQ(wal->append(MakeEntry(1, "a")), Status::Ok);
+    const auto result = wal->appendBatch({MakeEntry(1, "b"), MakeEntry(2, "c"),
+                                          MakeEntry(2, std::string(128, 'd')), MakeEntry(3, "e")});
+    ASSERT_EQ(result.status(), Status::Ok);
+    EXPECT_EQ(result.value(), 2U);
+    EXPECT_EQ(wal->segmentCount(), 4U);
+    wal.reset();
+    wal = OpenWal(root.path(), 110);
+    EXPECT_EQ(wal->nextIndex(), 6U);
+    EXPECT_EQ(wal->entryAt(4).value().payload.size(), 128U);
+    ASSERT_EQ(wal->writeAt(3, MakeEntry(4, "new")), Status::Ok);
+    ASSERT_EQ(wal->compact(2), Status::Ok);
+    const auto next = wal->appendBatch({MakeEntry(4, "x"), MakeEntry(4, "y")});
+    ASSERT_EQ(next.value(), 4U);
+    wal.reset();
+    wal = OpenWal(root.path(), 110);
+    EXPECT_EQ(wal->startIndex(), 3U);
+    const auto all = wal->entries(3, 6);
+    ASSERT_EQ(all.status(), Status::Ok);
+    EXPECT_EQ(all.value()[0].payload, "new");
+    EXPECT_EQ(all.value()[2].payload, "y");
+}
+
+TEST(WalBatch, RejectBeforeWriting) {
+    TempDir root;
+    auto wal = OpenWal(root.path());
+    EXPECT_EQ(wal->appendBatch({}).status(), Status::InvalidRequest);
+    EXPECT_EQ(wal->appendBatch(std::vector<WalEntry>(33)).status(), Status::InvalidRequest);
+    auto big = MakeEntry(1, std::string(SegmentedWal::kGroupBytes, 'x'));
+    EXPECT_EQ(wal->appendBatch({MakeEntry(1, "a"), big}).status(), Status::InvalidRequest);
+    EXPECT_EQ(wal->nextIndex(), 1U);
+    EXPECT_EQ(wal->appendBatch({big}).status(), Status::Ok);
+}
+
+TEST(WalBatch, DeadlineFifoByteLimitAndClose) {
+    TempDir root;
+    {
+        statekv::GroupCommitWriter writer(OpenWal(root.path()));
+        auto one = writer.submit(MakeEntry(1, "a"));
+        ASSERT_EQ(one.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+        EXPECT_EQ(one.get().value(), 1U);
+        std::vector<std::future<statekv::StatusOr<Index>>> replies;
+        for (int i = 0; i < 64; ++i)
+            replies.push_back(writer.submit(MakeEntry(1, std::to_string(i))));
+        for (int i = 0; i < 2; ++i)
+            replies.push_back(writer.submit(MakeEntry(1, std::string(150000, 'x'))));
+        writer.close();
+        for (std::size_t i = 0; i < replies.size(); ++i)
+            ASSERT_EQ(replies[i].get().value(), i + 2);
+        EXPECT_EQ(writer.submit(MakeEntry(1, "closed")).get().status(), Status::Unavailable);
+    }
+    auto wal = OpenWal(root.path());
+    ASSERT_EQ(wal->nextIndex(), 68U);
+    for (Index i = 2; i < 66; ++i) {
+        const auto entry = wal->entryAt(i);
+        EXPECT_EQ(entry.value().payload, std::to_string(i - 2));
+    }
+}
+}  // namespace
+
+TEST(WalBatch, ConcurrentProducersRetainIndexOwnership) {
+    TempDir root;
+    std::vector<std::string> expected(65);
+    {
+        statekv::GroupCommitWriter writer(OpenWal(root.path()), 8);
+        auto producer = [&](char tag) {
+            std::vector<std::future<statekv::StatusOr<Index>>> replies;
+            for (int i = 0; i < 32; ++i)
+                replies.push_back(writer.submit(MakeEntry(1, tag + std::to_string(i))));
+            return replies;
+        };
+        auto other = std::async(std::launch::async, producer, 'b');
+        auto a = producer('a');
+        auto b = other.get();
+        writer.close();
+        for (char tag : {'a', 'b'}) {
+            Index last = 0;
+            int i = 0;
+            for (auto& reply : tag == 'a' ? a : b) {
+                const auto result = reply.get();
+                ASSERT_EQ(result.status(), Status::Ok);
+                const auto index = result.value();
+                ASSERT_GT(index, last);
+                ASSERT_LT(index, expected.size());
+                ASSERT_TRUE(expected[index].empty());
+                expected[index] = tag + std::to_string(i++);
+                last = index;
+            }
+        }
+    }
+    auto wal = OpenWal(root.path());
+    ASSERT_EQ(wal->nextIndex(), expected.size());
+    for (Index i = 1; i < expected.size(); ++i) {
+        const auto item = wal->entryAt(i);
+        EXPECT_EQ(item.value().payload, expected[i]);
+    }
+}
+
+TEST(WalBatch, SameBytesAsSingleAppendAcrossSegments) {
+    TempDir singles;
+    TempDir grouped;
+    std::vector<WalEntry> batch;
+    for (int i = 0; i < 32; ++i)
+        batch.push_back(MakeEntry(1 + i / 8, std::string(i, static_cast<char>(i))));
+    {
+        auto left = OpenWal(singles.path(), 231);
+        auto right = OpenWal(grouped.path(), 231);
+        for (const auto& entry : batch) ASSERT_EQ(left->append(entry), Status::Ok);
+        ASSERT_EQ(right->appendBatch(batch).status(), Status::Ok);
+    }
+    const auto a = SegmentFiles(singles.path());
+    const auto b = SegmentFiles(grouped.path());
+    ASSERT_GT(a.size(), 1U);
+    ASSERT_EQ(a.size(), b.size());
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        EXPECT_EQ(a[i].first, b[i].first);
+        EXPECT_EQ(ReadBinary(a[i].second), ReadBinary(b[i].second));
+    }
+    EXPECT_EQ(ReadBinary(singles.path() + "/MANIFEST"), ReadBinary(grouped.path() + "/MANIFEST"));
+}
+
+TEST(WalBatch, BlockScanStopsAtSegmentAndRejectsDamagedPayload) {
+    TempDir root;
+    auto wal = OpenWal(root.path(), 1024);
+    ASSERT_EQ(wal->replaceSuffix(1, {MakeEntry(1, "a"), MakeEntry(2, "b"),
+        MakeEntry(3, std::string(300000, 'x')), MakeEntry(4, "d")}), Status::Ok);
+    const auto block = wal->entries(1, 5, true);
+    ASSERT_EQ(block.status(), Status::Ok);
+    ASSERT_EQ(block.value().size(), 2U);
+    auto large = wal->entries(3, 5, true);
+    ASSERT_EQ(large.status(), Status::Ok);
+    ASSERT_EQ(large.value().size(), 1U);
+    EXPECT_EQ(large.value().front().payload.size(), 300000U);
+    const auto path = SegmentFiles(root.path()).front().second;
+    auto bytes = ReadBinary(path);
+    ASSERT_FALSE(bytes.empty());
+    bytes.back() ^= 1;
+    WriteBinary(path, bytes);
+    EXPECT_EQ(wal->entries(1, 5, true).status(), Status::Corruption);
+    EXPECT_TRUE(wal->failed());
+}

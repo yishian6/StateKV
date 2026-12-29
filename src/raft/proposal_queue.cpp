@@ -1,6 +1,8 @@
 #include "proposal_queue.h"
 
+#include <algorithm>
 #include <utility>
+#include "wal/segmented_wal.h"
 
 namespace statekv {
 
@@ -29,7 +31,8 @@ Status ProposalQueue::submit(std::string command, CommandService::Completion cal
     return Status::Ok;
 }
 
-bool ProposalQueue::take(Item& item) {
+bool ProposalQueue::take(Item& item, std::vector<Item>* extra) {
+    if (extra) extra->clear();
     std::unique_lock<std::mutex> lock(mutex_);
     for (;;) {
         available_.wait(lock, [this] { return closed_ || !queue_.empty(); });
@@ -40,6 +43,7 @@ bool ProposalQueue::take(Item& item) {
         queue_.pop_front();
         auto it = pending_.find(item.id);
         if (it != pending_.end() && Clock::now() < it->second.deadline) {
+            if (extra) drainLocked(item, *extra);
             return true;
         }
         // 队列中超时的命令还未提案，可以直接拒绝。
@@ -49,7 +53,64 @@ bool ProposalQueue::take(Item& item) {
     }
 }
 
+std::vector<ProposalQueue::Item> ProposalQueue::drainAfter(const Item& first) {
+    std::vector<Item> extra;
+    std::lock_guard<std::mutex> lock(mutex_);
+    drainLocked(first, extra);
+    return extra;
+}
+
+void ProposalQueue::drainLocked(const Item& first, std::vector<Item>& extra) {
+    constexpr auto prefix = sizeof(std::uint32_t);
+    if (closed_ || queue_.empty() || first.command.size() > SegmentedWal::kGroupBytes - prefix)
+        return;
+    auto remaining = SegmentedWal::kGroupBytes - prefix - first.command.size();
+    extra.reserve(std::min(queue_.size(), SegmentedWal::kGroupEntries - 1));
+    while (!queue_.empty() && extra.size() < SegmentedWal::kGroupEntries - 1) {
+        auto& next = queue_.front();
+        if (remaining < prefix || next.command.size() > remaining - prefix) break;
+        // 过期队首留给 take 统一完成，避免在锁内回调或越过队首。
+        const auto it = pending_.find(next.id);
+        if (it == pending_.end() || Clock::now() >= it->second.deadline) break;
+        remaining -= prefix + next.command.size();
+        extra.push_back(std::move(next));
+        queue_.pop_front();
+    }
+}
+
+bool ProposalQueue::bind(Attempt id, Term term, Index index) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = pending_.find(id);
+    if (!term || !index || it == pending_.end() || it->second.position.first ||
+        (!queue_.empty() && id >= queue_.front().id)) return false;
+    const Position position{term, index};
+    if (!positions_.emplace(position, id).second) return false;
+    it->second.position = position;
+    has_positions_.store(true, std::memory_order_release);
+    return true;
+}
+
+void ProposalQueue::recordApplied(Term term, Index index, const ApplyResult& result) {
+    // bind 在 NuRaft 发布预提交索引之前完成。无在途批次时单条应用无需取队列锁。
+    if (!has_positions_.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto pos = positions_.find({term, index});
+    if (pos == positions_.end()) return;
+    auto& pending = pending_.at(pos->second);
+    if (pending.callback && !pending.applied) pending.applied = result;
+}
+
+void ProposalQueue::finishBatch(const std::vector<Attempt>& ids, Status status) {
+    const ApplyResult fallback{status == Status::Ok ? Status::Unavailable : status, {}, 0, 0};
+    for (const auto id : ids) complete(id, fallback, status == Status::Ok);
+}
+
 void ProposalQueue::finish(Attempt id, const ApplyResult& result) {
+    complete(id, result, false);
+}
+
+void ProposalQueue::complete(Attempt id, const ApplyResult& result, bool use_applied) {
+    std::optional<ApplyResult> applied;
     CommandService::Completion callback;
     bool expired = false;
     {
@@ -60,6 +121,11 @@ void ProposalQueue::finish(Attempt id, const ApplyResult& result) {
         }
         expired = Clock::now() >= it->second.deadline;
         callback = std::move(it->second.callback);
+        if (it->second.position.first) {
+            positions_.erase(it->second.position);
+            if (positions_.empty()) has_positions_.store(false, std::memory_order_release);
+        }
+        if (use_applied) applied = std::move(it->second.applied);
         bytes_ -= it->second.bytes;
         pending_.erase(it);
     }
@@ -67,7 +133,7 @@ void ProposalQueue::finish(Attempt id, const ApplyResult& result) {
         if (expired) {
             callback(ApplyResult{Status::Timeout, {}, 0, 0});
         } else {
-            callback(result);
+            callback(applied ? *applied : result);
         }
     }
 }
@@ -113,6 +179,8 @@ void ProposalQueue::close() {
         }
         closed_ = true;
         pending.swap(pending_);
+        positions_.clear();
+        has_positions_.store(false, std::memory_order_release);
         queue_.clear();
         bytes_ = 0;
     }

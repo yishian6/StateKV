@@ -85,12 +85,14 @@ Status prepareLogCompaction(rocksdb::DB& meta, const SegmentedWal& wal, Index th
     if (previous.status() != Status::Ok) return previous.status();
     SnapshotBoundary scan = previous.value();
     std::string next;
-    for (Index i = first; i <= published.index; ++i) {
-        auto entry = wal.entryAt(i);
-        if (entry.status() != Status::Ok) return entry.status();
-        const auto& r = entry.value();
-        if (!advanceBoundary(scan, i, r.term, r.type, r.payload)) return Status::Corruption;
-        if (i == through && !encode(scan, next)) return Status::Unavailable;
+    for (Index i = first; i <= published.index;) {
+        auto block = wal.entries(i, published.index + 1, true);
+        if (block.status() != Status::Ok) return block.status();
+        for (const auto& r : block.value()) {
+            if (!advanceBoundary(scan, i, r.term, r.type, r.payload)) return Status::Corruption;
+            if (i == through && !encode(scan, next)) return Status::Unavailable;
+            ++i;
+        }
     }
     if (scan.term != published.term || scan.config_index != published.config_index ||
         scan.config != published.config || scan.prefix != published.prefix)

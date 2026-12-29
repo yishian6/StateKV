@@ -4,23 +4,27 @@
 #include <cstdlib>
 #include <cstring>
 #include <unistd.h>
+#include "batch_probe.h"
 
 namespace {
-bool hit(int fd, const char* name, const char* component, bool rocks_log = false) {
+bool hit(int fd, const char* name, const char* component, bool rocks_log = false,
+         const char* suffix = "", const char* target = ".hit") {
     const int saved = errno;
     const char* mode = std::getenv("SKV_FAULT");
     const char* trigger = std::getenv("SKV_TRIGGER");
     if (!mode || !trigger || std::strcmp(mode, name) != 0) return false;
-    char link[64], path[4096], marker[4096];
+    char link[64], path[4096], source[4096], marker[4096];
     std::snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
     const auto n = ::readlink(link, path, sizeof(path) - 1);
     if (n > 0) {
         path[n] = 0;
-        const int len = std::snprintf(marker, sizeof(marker), "%s.hit", trigger);
+        const int src = std::snprintf(source, sizeof(source), "%s%s", trigger, suffix);
+        const int len = std::snprintf(marker, sizeof(marker), "%s%s", trigger, target);
         if (std::strstr(path, component) &&
             (!rocks_log || (n >= 4 && std::strcmp(path + n - 4, ".log") == 0)) &&
+            src > 0 && src < static_cast<int>(sizeof(source)) &&
             len > 0 && len < static_cast<int>(sizeof(marker)) &&
-            ::rename(trigger, marker) == 0) return true;
+            ::rename(source, marker) == 0) return true;
     }
     errno = saved;
     return false;
@@ -79,11 +83,51 @@ int __wrap_fsync(int fd) {
 }
 
 int __wrap_fdatasync(int fd) {
+    // 只计数提案线程在本次共享批内实际发出的同步。故障标记由控制进程指定节点。
+    if (statekv::activeGroup) ++statekv::activeGroup->syncs;
+    const char* batch = std::getenv("SKV_BATCH_FAULT");
+    const bool armed = batch && *batch;
+    const bool tail = armed && std::strcmp(batch, "batch_tail") == 0;
+    const bool single = armed && std::strcmp(batch, "single_slow") == 0;
+    const bool first = armed && (single || std::strcmp(batch, "group_small") == 0 ||
+                                 std::strcmp(batch, "group_error") == 0 ||
+                                 std::strcmp(batch, "group_crash") == 0);
+    const char* phase = first ? ".arm" : (tail ? ".arm.third" : ".arm.first");
+    const bool inject = armed && hit(fd, single ? "single_slow" : "batch",
+                                     "/raft_wal/wal-", false, phase, ".arm.hit");
+    if (inject && (tail || std::strcmp(batch, "batch_sync") == 0 ||
+                   std::strcmp(batch, "group_error") == 0 ||
+                   std::strcmp(batch, "group_split_error") == 0)) {
+        errno = EIO;
+        return -1;
+    }
+    if (inject && (single || std::strcmp(batch, "batch_slow") == 0 ||
+                   std::strcmp(batch, "batch_quorum") == 0 ||
+                   std::strcmp(batch, "group_small") == 0 ||
+                   std::strcmp(batch, "group_slow") == 0 ||
+                   std::strcmp(batch, "group_cross") == 0)) {
+        char release[4096];
+        const int n = std::snprintf(release, sizeof(release), "%s.release", std::getenv("SKV_TRIGGER"));
+        if (n < 0 || n >= static_cast<int>(sizeof(release))) std::_Exit(98);
+        for (int i = 0; ::access(release, F_OK) != 0; ++i) {
+            if (i >= 5000) std::_Exit(98);
+            ::usleep(1000);
+        }
+    }
     if (hit(fd, "sync", "/raft_wal/wal-") || syncError(fd)) {
         errno = EIO;
         return -1;
     }
     const int result = __real_fdatasync(fd);
+    if (result == 0 && armed) {
+        if (inject && (std::strcmp(batch, "batch_crash") == 0 ||
+                       std::strcmp(batch, "group_crash") == 0)) std::_Exit(86);
+        if (tail) {
+            hit(fd, "batch", "/raft_wal/wal-", false, ".arm.second", ".arm.third");
+            hit(fd, "batch", "/raft_wal/wal-", false, ".arm.first", ".arm.second");
+        }
+        hit(fd, "batch", "/raft_wal/wal-", false, ".arm", ".arm.first");
+    }
     if (result == 0 && hit(fd, "crash", "/raft_wal/wal-")) std::_Exit(86);
     return result;
 }

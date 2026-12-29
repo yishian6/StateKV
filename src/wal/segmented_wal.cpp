@@ -6,6 +6,8 @@
 #include "wal/segmented_wal.h"
 
 #include <algorithm>
+#include <atomic>
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -268,7 +270,8 @@ bool decodeSegmentHeader(std::string_view bytes, std::uint64_t expected_file_id,
     return true;
 }
 
-bool encodeRecord(const WalEntry& entry, Index index, std::string& out) {
+template <typename Record>
+bool appendEncodedRecord(const Record& entry, Index index, std::string& out) {
     if (entry.payload.size() > kMaxPayloadBytes ||
         entry.payload.size() > std::numeric_limits<std::uint32_t>::max()) {
         return false;
@@ -284,7 +287,7 @@ bool encodeRecord(const WalEntry& entry, Index index, std::string& out) {
     appendU32(header, crc);
     // 恢复时必须能在正文不完整时独立验证长度字段。
     appendU32(header, crc32c(header));
-    out = std::move(header);
+    out.append(header);
     out.append(entry.payload);
     return true;
 }
@@ -394,7 +397,9 @@ struct SegmentedWal::Impl {
     Options options;
     std::filesystem::path directory;
     mutable std::mutex mutex;
-    bool failed = false;
+    // 写者先持 mutex，再短暂持 index_mutex 发布索引。元数据读者只取后者。
+    mutable std::mutex index_mutex;
+    std::atomic<bool> failed{false};
     std::uint64_t generation = 0;
     std::string cluster_id;
     std::uint64_t node_id = 0;
@@ -740,34 +745,44 @@ struct SegmentedWal::Impl {
         return createNew();
     }
 
-    Status readRecordLocked(const RecordLocation& location, Index expected_index,
-                            WalRecord& record) const {
-        const std::string path = segmentPath(directory, location.file_id);
-        const UniqueFd fd(::open(path.c_str(), O_RDONLY));
-        if (!fd) {
-            return Status::Unavailable;
+    // 范围由持锁调用方校验。只使用已建立的索引定位，磁盘长度不能决定分配量。
+    Status readRangeLocked(Index begin, Index end, std::vector<WalRecord>& out,
+                           bool one_block = false) const {
+        const auto at = [&](Index i) -> const RecordLocation& {
+            return records[static_cast<std::size_t>(i - startIndexLocked())];
+        };
+        std::string bytes;
+        while (begin < end) {
+            const auto& first = at(begin);
+            Index limit = begin;
+            std::size_t size = 0;
+            while (limit < end) {
+                const auto& loc = at(limit);
+                const auto length = kRecordHeaderSize + loc.payload_len;
+                if (loc.file_id != first.file_id || (size && size + length > kGroupBytes))
+                    break;
+                if (loc.offset != first.offset + size) return Status::Corruption;
+                size += length;
+                ++limit;
+            }
+            const UniqueFd fd(::open(segmentPath(directory, first.file_id).c_str(), O_RDONLY));
+            if (!fd) return Status::Unavailable;
+            bytes.resize(size);
+            if (!preadAll(fd.get(), first.offset, bytes.data(), size)) return Status::Unavailable;
+            std::string_view remaining(bytes);
+            for (; begin < limit; ++begin) {
+                const auto& loc = at(begin);
+                const auto header = remaining.substr(0, kRecordHeaderSize);
+                const auto payload = remaining.substr(kRecordHeaderSize, loc.payload_len);
+                RecordHeader parsed;
+                if (!decodeRecordHeader(header, parsed) || parsed.index != begin ||
+                    parsed.term != loc.term || parsed.payload_len != loc.payload_len ||
+                    !verifyRecordCrc(header, payload, parsed.crc)) return Status::Corruption;
+                out.push_back({begin, parsed.term, parsed.type, std::string(payload)});
+                remaining.remove_prefix(kRecordHeaderSize + loc.payload_len);
+            }
+            if (one_block) break;
         }
-        std::string header(kRecordHeaderSize, '\0');
-        if (!preadAll(fd.get(), location.offset, &header[0], header.size())) {
-            return Status::Unavailable;
-        }
-        RecordHeader parsed;
-        if (!decodeRecordHeader(header, parsed) || parsed.index != expected_index ||
-            parsed.term != location.term || parsed.payload_len != location.payload_len) {
-            return Status::Corruption;
-        }
-        std::string payload(parsed.payload_len, '\0');
-        if (!payload.empty() &&
-            !preadAll(fd.get(), location.offset + kRecordHeaderSize, &payload[0], payload.size())) {
-            return Status::Unavailable;
-        }
-        if (!verifyRecordCrc(header, payload, parsed.crc)) {
-            return Status::Corruption;
-        }
-        record.index = expected_index;
-        record.term = parsed.term;
-        record.type = parsed.type;
-        record.payload = std::move(payload);
         return Status::Ok;
     }
 
@@ -803,6 +818,15 @@ struct SegmentedWal::Impl {
             std::uint64_t current_base = 0;
             std::uint64_t current_offset = 0;
             bool current_has_records = false;
+            // current_offset 包含缓冲中的记录。切段和发布前必须先写清缓冲。
+            std::string pending;
+            const auto writePending = [&] {
+                if (pending.empty()) return true;
+                if (!pwriteAll(current_fd.get(), current_offset - pending.size(),
+                               pending.data(), pending.size())) return false;
+                pending.clear();
+                return true;
+            };
             Index expected = static_cast<Index>(new_base + 1);
             for (const auto& record : source) {
                 if (record.index != expected) {
@@ -811,15 +835,13 @@ struct SegmentedWal::Impl {
                     }
                     return failLocked(Status::Corruption);
                 }
-                std::string encoded;
-                WalEntry entry{record.term, record.type, record.payload};
-                if (!encodeRecord(entry, record.index, encoded)) {
+                if (record.payload.size() > kMaxPayloadBytes)
                     return failLocked(Status::Corruption);
-                }
-                const bool need_new =
-                    !current_fd ||
-                    (current_has_records &&
-                     current_offset + encoded.size() > options.segment_size);
+                const auto size = kRecordHeaderSize + record.payload.size();
+                const bool need_new = !current_fd ||
+                    (current_has_records && current_offset + size > options.segment_size);
+                if ((need_new || pending.size() + size > kGroupBytes) && !writePending())
+                    return failLocked(Status::Unavailable);
                 if (need_new) {
                     if (current_fd) {
                         if (::fsync(current_fd.get()) != 0) {
@@ -838,21 +860,17 @@ struct SegmentedWal::Impl {
                     }
                     current_has_records = false;
                 }
-                const auto status = pwriteAll(current_fd.get(), current_offset, encoded.data(),
-                                              encoded.size());
-                if (status == false) {
-                    ::unlink(segmentPath(directory, current_id).c_str());
-                    return failLocked(Status::Unavailable);
-                }
+                if (!appendEncodedRecord(record, record.index, pending))
+                    return failLocked(Status::Corruption);
                 new_records.push_back(RecordLocation{current_id, current_offset,
                                                      static_cast<std::uint32_t>(
                                                          record.payload.size()),
                                                      record.term});
-                current_offset += encoded.size();
+                current_offset += size;
                 current_has_records = true;
                 ++expected;
             }
-            if (::fsync(current_fd.get()) != 0) {
+            if (!writePending() || ::fsync(current_fd.get()) != 0) {
                 return failLocked(Status::Unavailable);
             }
             new_segments.push_back(SegmentInfo{current_id, current_base, 0});
@@ -901,15 +919,18 @@ struct SegmentedWal::Impl {
             old_ids.push_back(segment.file_id);
         }
         generation += 1;
-        base_index = new_base;
-        base_term = new_base_term;
+        {
+            std::lock_guard<std::mutex> publish(index_mutex);
+            base_index = new_base;
+            base_term = new_base_term;
+            records.swap(new_records);
+        }
         next_file_id = allocated_next;
         segments = std::move(new_segments);
         active_file_id = new_active_id;
         active_fd = std::move(new_active_fd);
         active_offset = new_active_offset;
         active_has_records = new_active_has_records;
-        records = std::move(new_records);
 
         std::vector<std::uint64_t> new_ids;
         for (const auto& segment : segments) {
@@ -925,63 +946,92 @@ struct SegmentedWal::Impl {
         return Status::Ok;
     }
 
-    Status appendLocked(const WalEntry& entry, Index* assigned_index) {
-        if (failed) {
-            return Status::Unavailable;
+    // 调用时旧段中所有记录均已同步，MANIFEST 可以安全引用其封口长度。
+    Status rollLocked(Index index) {
+        const std::uint64_t new_id = next_file_id;
+        UniqueFd new_fd;
+        std::uint64_t new_offset = 0;
+        const auto created = createSegmentFile(new_id, index, new_fd, new_offset);
+        if (created != Status::Ok) {
+            return failLocked(created);
         }
-        std::string encoded;
-        const Index index = nextIndexLocked();
-        if (index == std::numeric_limits<Index>::max() || !encodeRecord(entry, index, encoded)) {
-            return failLocked(Status::InvalidRequest);
-        }
-        if (active_has_records &&
-            active_offset + encoded.size() > options.segment_size) {
-            const std::uint64_t new_id = next_file_id;
-            UniqueFd new_fd;
-            std::uint64_t new_offset = 0;
-            const auto created = createSegmentFile(new_id, index, new_fd, new_offset);
-            if (created != Status::Ok) {
-                return failLocked(created);
-            }
-            if (::fsync(new_fd.get()) != 0 || !fsyncDirectory(directory)) {
-                ::unlink(segmentPath(directory, new_id).c_str());
-                return failLocked(Status::Unavailable);
-            }
-            Manifest manifest = currentManifestLocked();
-            manifest.generation += 1;
-            manifest.next_file_id = new_id + 1;
-            manifest.active_file_id = new_id;
-            for (auto& segment : manifest.segments) {
-                if (segment.file_id == active_file_id) {
-                    segment.sealed_length = active_offset;
-                }
-            }
-            manifest.segments.push_back(SegmentInfo{new_id, index, 0});
-            const auto published = publishManifest(manifest);
-            if (published != Status::Ok) {
-                return failLocked(published);
-            }
-            segments = std::move(manifest.segments);
-            generation = manifest.generation;
-            next_file_id = manifest.next_file_id;
-            active_file_id = new_id;
-            active_fd = std::move(new_fd);
-            active_offset = new_offset;
-            active_has_records = false;
-        }
-        const auto write_offset = active_offset;
-        if (!pwriteAll(active_fd.get(), write_offset, encoded.data(), encoded.size()) ||
-            ::fdatasync(active_fd.get()) != 0) {
+        if (::fsync(new_fd.get()) != 0 || !fsyncDirectory(directory)) {
+            ::unlink(segmentPath(directory, new_id).c_str());
             return failLocked(Status::Unavailable);
         }
-        records.push_back(RecordLocation{active_file_id, write_offset,
-                                         static_cast<std::uint32_t>(entry.payload.size()),
-                                         entry.term});
-        active_offset += encoded.size();
-        active_has_records = true;
-        if (assigned_index != nullptr) {
-            *assigned_index = index;
+        Manifest manifest = currentManifestLocked();
+        manifest.generation += 1;
+        manifest.next_file_id = new_id + 1;
+        manifest.active_file_id = new_id;
+        for (auto& segment : manifest.segments) {
+            if (segment.file_id == active_file_id) {
+                segment.sealed_length = active_offset;
+            }
         }
+        manifest.segments.push_back(SegmentInfo{new_id, index, 0});
+        const auto published = publishManifest(manifest);
+        if (published != Status::Ok) {
+            return failLocked(published);
+        }
+        segments = std::move(manifest.segments);
+        generation = manifest.generation;
+        next_file_id = manifest.next_file_id;
+        active_file_id = new_id;
+        active_fd = std::move(new_fd);
+        active_offset = new_offset;
+        active_has_records = false;
+        return Status::Ok;
+    }
+
+    Status appendLocked(const WalEntry* entries, std::size_t count, Index* assigned_index) {
+        if (failed) return Status::Unavailable;
+        const Index first = nextIndexLocked();
+        if (count > std::numeric_limits<Index>::max() - first)
+            return failLocked(Status::InvalidRequest);
+
+        std::array<RecordLocation, SegmentedWal::kGroupEntries> pending;
+        std::string bytes;
+        for (std::size_t begin = 0; begin < count;) {
+            const auto recordSize = [&](std::size_t i) {
+                return kRecordHeaderSize + entries[i].payload.size();
+            };
+            if (active_has_records && (active_offset >= options.segment_size ||
+                recordSize(begin) > options.segment_size - active_offset)) {
+                const auto status = rollLocked(first + begin);
+                if (status != Status::Ok) return status;
+            }
+            // 空段允许单条超出段目标大小，后续记录必须放入新段。
+            const auto space = options.segment_size > active_offset ?
+                options.segment_size - active_offset : 0;
+            std::size_t end = begin + 1;
+            auto size = recordSize(begin);
+            while (end < count && size < space && recordSize(end) <= space - size) {
+                size += recordSize(end++);
+            }
+            bytes.clear();
+            bytes.reserve(size);
+            for (auto i = begin; i < end; ++i) {
+                if (!appendEncodedRecord(entries[i], first + i, bytes))
+                    return failLocked(Status::InvalidRequest);
+            }
+            if (!pwriteAll(active_fd.get(), active_offset, bytes.data(), bytes.size()) ||
+                ::fdatasync(active_fd.get()) != 0) {
+                return failLocked(Status::Unavailable);
+            }
+            // 切段后仍保留旧的可见尾，整批同步完再一次发布。
+            for (auto i = begin; i < end; ++i) {
+                pending[i] = RecordLocation{active_file_id, active_offset,
+                    static_cast<std::uint32_t>(entries[i].payload.size()), entries[i].term};
+                active_offset += recordSize(i);
+            }
+            active_has_records = true;
+            begin = end;
+        }
+        {
+            std::lock_guard<std::mutex> publish(index_mutex);
+            for (std::size_t i = 0; i < count; ++i) records.push_back(pending[i]);
+        }
+        if (assigned_index) *assigned_index = first;
         return Status::Ok;
     }
 
@@ -998,15 +1048,8 @@ struct SegmentedWal::Impl {
         }
         std::vector<WalRecord> replacement;
         replacement.reserve(static_cast<std::size_t>(index - startIndexLocked()) + batch.size());
-        for (Index current = startIndexLocked(); current < index; ++current) {
-            WalRecord record;
-            const auto& location = records[static_cast<std::size_t>(current - startIndexLocked())];
-            const auto status = readRecordLocked(location, current, record);
-            if (status != Status::Ok) {
-                return failLocked(status);
-            }
-            replacement.push_back(std::move(record));
-        }
+        const auto status = readRangeLocked(startIndexLocked(), index, replacement);
+        if (status != Status::Ok) return failLocked(status);
         for (const auto& entry : batch) {
             replacement.push_back({index++, entry.term, entry.type, entry.payload});
         }
@@ -1030,16 +1073,8 @@ struct SegmentedWal::Impl {
         if (first < nextIndexLocked()) {
             const Index begin = first > startIndexLocked() ? first : startIndexLocked();
             retained.reserve(static_cast<std::size_t>(nextIndexLocked() - begin));
-            for (Index current = begin; current < nextIndexLocked(); ++current) {
-                WalRecord record;
-                const auto& location =
-                    records[static_cast<std::size_t>(current - startIndexLocked())];
-                const auto status = readRecordLocked(location, current, record);
-                if (status != Status::Ok) {
-                    return failLocked(status);
-                }
-                retained.push_back(std::move(record));
-            }
+            const auto status = readRangeLocked(begin, nextIndexLocked(), retained);
+            if (status != Status::Ok) return failLocked(status);
         }
         return rewriteGenerationLocked(retained, last_index, new_base_term);
     }
@@ -1077,7 +1112,23 @@ StatusOr<std::unique_ptr<SegmentedWal>> SegmentedWal::open(Options options) {
 
 Status SegmentedWal::append(const WalEntry& entry, Index* assigned_index) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    return impl_->appendLocked(entry, assigned_index);
+    if (impl_->failed) return Status::Unavailable;
+    if (entry.payload.size() > kMaxPayloadBytes) return impl_->failLocked(Status::InvalidRequest);
+    return impl_->appendLocked(&entry, 1, assigned_index);
+}
+
+StatusOr<Index> SegmentedWal::appendBatch(const std::vector<WalEntry>& batch) {
+    if (batch.empty() || batch.size() > kGroupEntries)
+        return StatusOr<Index>(Status::InvalidRequest);
+    std::size_t remaining = kGroupBytes;
+    for (const auto& entry : batch) {
+        if (entry.payload.size() > remaining) return StatusOr<Index>(Status::InvalidRequest);
+        remaining -= entry.payload.size();
+    }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    Index first = 0;
+    const auto status = impl_->appendLocked(batch.data(), batch.size(), &first);
+    return status == Status::Ok ? StatusOr<Index>(first) : StatusOr<Index>(status);
 }
 
 Status SegmentedWal::writeAt(Index index, const WalEntry& entry) {
@@ -1134,22 +1185,20 @@ StatusOr<WalRecord> SegmentedWal::entryAt(Index index) const {
     if (index < impl_->startIndexLocked() || index >= impl_->nextIndexLocked()) {
         return StatusOr<WalRecord>(Status::NotFound);
     }
-    WalRecord record;
-    const auto& location =
-        impl_->records[static_cast<std::size_t>(index - impl_->startIndexLocked())];
-    const auto status = impl_->readRecordLocked(location, index, record);
+    std::vector<WalRecord> result;
+    const auto status = impl_->readRangeLocked(index, index + 1, result);
     if (status != Status::Ok) {
         return StatusOr<WalRecord>(impl_->failLocked(status));
     }
-    return StatusOr<WalRecord>(std::move(record));
+    return StatusOr<WalRecord>(std::move(result.front()));
 }
 
-StatusOr<Term> SegmentedWal::termAt(Index index) const {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
+StatusOr<Term> SegmentedWal::termAt(Index index, bool include_base) const {
+    std::lock_guard<std::mutex> lock(impl_->index_mutex);
     if (impl_->failed) {
         return StatusOr<Term>(Status::Unavailable);
     }
-    if (index == impl_->base_index) {
+    if (include_base && index == impl_->base_index) {
         return StatusOr<Term>(impl_->base_term);
     }
     if (index < impl_->startIndexLocked() || index >= impl_->nextIndexLocked()) {
@@ -1159,7 +1208,7 @@ StatusOr<Term> SegmentedWal::termAt(Index index) const {
         impl_->records[static_cast<std::size_t>(index - impl_->startIndexLocked())].term);
 }
 
-StatusOr<std::vector<WalRecord>> SegmentedWal::entries(Index start, Index end) const {
+StatusOr<std::vector<WalRecord>> SegmentedWal::entries(Index start, Index end, bool one_block) const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (impl_->failed) {
         return StatusOr<std::vector<WalRecord>>(Status::Unavailable);
@@ -1168,27 +1217,20 @@ StatusOr<std::vector<WalRecord>> SegmentedWal::entries(Index start, Index end) c
         return StatusOr<std::vector<WalRecord>>(Status::InvalidRequest);
     }
     std::vector<WalRecord> result;
-    result.reserve(static_cast<std::size_t>(end - start));
-    for (Index index = start; index < end; ++index) {
-        WalRecord record;
-        const auto& location =
-            impl_->records[static_cast<std::size_t>(index - impl_->startIndexLocked())];
-        const auto status = impl_->readRecordLocked(location, index, record);
-        if (status != Status::Ok) {
-            return StatusOr<std::vector<WalRecord>>(impl_->failLocked(status));
-        }
-        result.push_back(std::move(record));
-    }
+    if (!one_block) result.reserve(static_cast<std::size_t>(end - start));
+    const auto status = impl_->readRangeLocked(start, end, result, one_block);
+    if (status != Status::Ok)
+        return StatusOr<std::vector<WalRecord>>(impl_->failLocked(status));
     return StatusOr<std::vector<WalRecord>>(std::move(result));
 }
 
 Index SegmentedWal::startIndex() const {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
+    std::lock_guard<std::mutex> lock(impl_->index_mutex);
     return impl_->startIndexLocked();
 }
 
 Index SegmentedWal::nextIndex() const {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
+    std::lock_guard<std::mutex> lock(impl_->index_mutex);
     return impl_->nextIndexLocked();
 }
 

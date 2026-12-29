@@ -16,6 +16,7 @@
 #include <thread>
 #include "kv.pb.h"
 #include "metrics.h"
+#include "retry.h"
 
 namespace {
 using Request = statekv::v4::KvRequest;
@@ -154,6 +155,7 @@ struct Driver {
             Reply reply;
             Second counters;
             bool uncertain = false;
+            unsigned visited = 0;
             for (int attempt = 0; ; ++attempt) {
                 const auto remaining = deadline * 1000LL - (now() - begin);
                 if (remaining <= 0) {
@@ -162,6 +164,7 @@ struct Driver {
                     break;
                 }
                 if (attempt) ++counters.retries;
+                visited |= 1U << node;
                 brpc::Controller ctl;
                 ctl.set_timeout_ms((remaining + 999)/1000);
                 statekv::v4::KVService_Stub stub(&channels[node]);
@@ -180,14 +183,16 @@ struct Driver {
                 uncertain |= write && (s == Reply::TIMEOUT || s == Reply::UNAVAILABLE);
                 errors << "{\"us\":" << now() << ",\"client\":\"" << req.client_id()
                        << "\",\"request\":" << seq << ",\"key\":" << key << ",\"attempt\":" << attempt
-                       << ",\"node\":" << node+1 << ",\"status\":\"" << Reply::Status_Name(s) << "\"}\n";
+                       << ",\"leader_hint\":" << reply.leader_hint() << ",\"node\":" << node+1 << ",\"status\":\"" << Reply::Status_Name(s) << "\"}\n";
                 if (s != Reply::BUSY && s != Reply::TIMEOUT && s != Reply::UNAVAILABLE &&
                     s != Reply::NOT_LEADER) break;
-                node = reply.leader_hint() && reply.leader_hint() <= 3 ?
-                    int(reply.leader_hint()) - 1 : (node+1)%3;
+                const auto left = deadline * 1000LL - (now() - begin);
+                const auto route = redirect(node, reply.leader_hint(), visited, attempt, left);
+                node = route.node;
                 if (attempt == retries) break;
-                if (s != Reply::NOT_LEADER)
-                    std::this_thread::sleep_for(microseconds(std::min(5000LL,remaining)));
+                const auto delay = s == Reply::NOT_LEADER ? route.delay_us : std::min(5000LL, left);
+                if (delay > 0) std::this_thread::sleep_for(microseconds(delay));
+                if (visited == 7) visited = 0;
             }
             const auto done = now();
             const bool ok = reply.status() == Reply::OK;

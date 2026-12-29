@@ -4,6 +4,7 @@
  */
 
 #include "disk_log_store.h"
+#include "group_proposal.h"
 
 #include <cstddef>
 #include <cstring>
@@ -71,6 +72,18 @@ nuraft::ptr<nuraft::log_entry> DiskLogStore::last_entry() const {
 
 nuraft::ulong DiskLogStore::append(nuraft::ptr<nuraft::log_entry>& entry) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (auto* group = activeGroup) {
+        // 仅给这一批的 pre_commit 预留位置。next_slot 和复制读取只看已同步 WAL。
+        const auto offset = group->entries.size();
+        if (!offset) group->first = next_slot();
+        require(!group->durable && offset < group->logs.size() &&
+                group->logs.size() <= SegmentedWal::kGroupEntries &&
+                group->logs.size() <= kLast - group->first && next_slot() == group->first &&
+                entry && entry->get_val_type() == nuraft::app_log &&
+                entry->get_term() == group->term && entry->get_buf_ptr() == group->logs[offset]);
+        group->entries.push_back(encode(entry));
+        return group->first + offset;
+    }
     Index index = 0;
     require(next_slot() < kLast && wal_->append(encode(entry), &index) == Status::Ok);
     return index;
@@ -97,9 +110,8 @@ nuraft::ptr<nuraft::log_entry> DiskLogStore::entry_at(nuraft::ulong index) {
 }
 
 nuraft::ulong DiskLogStore::term_at(nuraft::ulong index) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (index < start_index() || index >= next_slot()) return 0;
-    auto term = wal_->termAt(index);
+    auto term = wal_->termAt(index, false);
+    if (term.status() == Status::NotFound) return 0;
     require(term.status() == Status::Ok);
     return term.value();
 }
@@ -210,7 +222,17 @@ bool DiskLogStore::flush() {
     return true;
 }
 
-void DiskLogStore::end_of_append_batch(nuraft::ulong, nuraft::ulong) {
+void DiskLogStore::end_of_append_batch(nuraft::ulong first,
+                                       nuraft::ulong count) {
+    if (auto* group = activeGroup) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        require(!group->durable && first == group->first && first == next_slot() &&
+                count == group->logs.size() && count == group->entries.size());
+        const auto written = wal_->appendBatch(group->entries);
+        require(written.status() == Status::Ok && written.value() == first);
+        group->durable = true;
+        return;
+    }
     // append 已逐条同步。批次结束时再次确认底层仍可同步。
     flush();
 }

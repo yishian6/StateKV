@@ -33,6 +33,10 @@ struct RaftNodeOptions {
     std::vector<RaftMember> members;
     ServiceOptions service_options;
     std::chrono::milliseconds request_timeout{1500};
+    // 主节点合并当前排队命令，启用 NuRaft 单锁模式。
+    bool group_commit = false;
+    /// 压测对照用，逐条追加也使用 NuRaft 单锁。
+    bool single_mutex = false;
 };
 
 /**

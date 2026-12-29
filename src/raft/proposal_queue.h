@@ -1,11 +1,15 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <map>
 #include <mutex>
 #include <thread>
+#include <optional>
+#include <vector>
+#include <utility>
 
 #include "statekv/service/command_service.h"
 
@@ -23,19 +27,32 @@ public:
     ProposalQueue(ServiceOptions limits, std::chrono::milliseconds timeout);
     ~ProposalQueue();
     Status submit(std::string command, CommandService::Completion callback);
-    bool take(Item& item);
+    bool take(Item& item, std::vector<Item>* extra = nullptr);
+    /// 仅供故障探针在取出首条后暂停消费者，再收集积压。
+    std::vector<Item> drainAfter(const Item& first);
     void finish(Attempt id, const ApplyResult& result);
+    /// 为已出队的请求绑定预提交位置。一个位置和一次尝试只能各绑定一次。
+    [[nodiscard]] bool bind(Attempt id, Term term, Index index);
+    /// 仅缓存对应位置的首次本地应用结果，不完成 RPC。
+    void recordApplied(Term term, Index index, const ApplyResult& result);
+    /// 批末通知只提供共识状态。成功时逐项取本地结果，缺失时返回 Unavailable。
+    void finishBatch(const std::vector<Attempt>& ids, Status status);
     // 节点所有者调用，停止接入并收回所有等待者；迟到的回调仍可安全调用 finish。
     void close();
 
 private:
     using Clock = std::chrono::steady_clock;
+    using Position = std::pair<Term, Index>;
     struct Pending {
         Clock::time_point deadline;
         std::size_t bytes;
         CommandService::Completion callback;
+        Position position{};
+        std::optional<ApplyResult> applied{};
     };
+    void drainLocked(const Item& first, std::vector<Item>& extra);
     void expire();
+    void complete(Attempt id, const ApplyResult& result, bool use_applied);
 
     const ServiceOptions limits_;
     const std::chrono::milliseconds timeout_;
@@ -47,6 +64,8 @@ private:
     std::size_t bytes_ = 0;
     std::deque<Item> queue_;
     std::map<Attempt, Pending> pending_;
+    std::map<Position, Attempt> positions_;
+    std::atomic<bool> has_positions_{false};
     std::thread timer_;
 };
 

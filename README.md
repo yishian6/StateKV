@@ -10,7 +10,8 @@ StateKV 是一个面向 Linux 的 C++17 分布式键值存储项目，目标是�
 - **M1 状态机与 brpc 入口已完成（单进程直接 apply）**：命令编码、CAS 语义、写去重、client 容量、同批持久化，以及 Read/Mutate 校验、有界队列、唯一完成权、响应丢失重试、并发 CAS 和关停排空均已实现。单元测试位于 `tests/unit/`，brpc 集成测试位于 `tests/integration/`。设计细节见本地 `docs/StateKV-v4.0.md`。
 - **M2 三节点（内存日志）**：集群成员由配置文件描述，固定三个投票节点；引导节点启动后逐个加入其余节点，三成员就绪后才开放 brpc 业务端口。已接通 NuRaft 提案、状态机应用、Leader 路由、日志读、并发 CAS 与杀主后的重试去重。三进程集群测试位于 `tests/cluster/`。M2 使用内存日志/状态管理，进程重启恢复留待 M3 的 WAL。
 - **M3 磁盘（已通过验收）**：自研分段 WAL 核心已独立完成，包含 MANIFEST、段文件、CRC32C、滚动、冲突/压缩新代发布、尾部截断恢复与损坏拒启；`tests/storage/segmented_wal_test.cpp` 已覆盖。WAL v2 使用 36 字节记录头，恢复时先校验头部 CRC32C 和索引，拒绝打开 v1 格式。NuRaft 已接入 `DiskLogStore`，整批替换使用一次清单发布。独立 RocksDB `raft_meta` 同步保存节点身份、任期投票和配置。
-- **M4 交付（进行中）**。状态机支持在当前已应用索引生成本地 RocksDB Checkpoint，创建后只读校验 SST 校验和及 v3 元数据。该接口由状态机所有者串行调用，校验期间会暂停应用。服务端已接入 NuRaft 在线快照接收、安装和中断恢复。自动快照和常规日志回收已开启。三进程整群重启与单键历史检查见 M4.5。
+- **M4 功能交付与原版基线采集完成**。状态机支持在当前已应用索引生成本地 RocksDB Checkpoint，创建后只读校验 SST 校验和及 v3 元数据。该接口由状态机所有者串行调用，校验期间会暂停应用。服务端已接入 NuRaft 在线快照接收、安装和中断恢复。自动快照和常规日志回收已开启。三进程整群重启与单键历史检查见 M4.5。修复版完成了单轮写入复测，完整矩阵仍待复验。
+- **M5 性能优化进行中**。独立 WAL 组提交、换代合并写和分块读取已实现。WAL 索引读取已与刷盘解耦。服务端默认逐条同步，可通过 `--group-commit` 启用 Leader 批量提案和共享刷盘。
 
 ## M1 运行约定
 
@@ -44,6 +45,16 @@ cli=./build/debug-asan/statekv-cli
 三节点服务默认将排队及等待 NuRaft 最终结果的请求合计限制在 1024 条、16 MiB 编码命令内。容量不足返回 `BUSY`。服务端从入队起计时，默认 1500 ms 到期。排队超时会撤销命令，已提案超时只结束 RPC 等待，操作仍可能生效。CLI 的 `--timeout-ms` 则控制单次客户端调用。
 
 集群验收会在临时目录启动三个进程，使用测试代理截断一次 CAS 回包，终止 Leader 后验证新主上的值和原版本，再终止一个节点检查少数派读写。可用 `ctest --preset release -R three_node -V` 复跑。
+
+### 可选的 Leader 组提交
+
+在每个节点的启动命令后加 `--group-commit`，换主后新 Leader 也会使用该模式。移除参数并逐节点重启即可恢复默认路径，数据格式不变。重启已有节点时不要加 `--init`。
+
+- 提案线程只合并已经排队的连续命令，不等凑批。每批最多 32 条，编码载荷合计最多 256 KiB。单条和超出批量上限的合法单条命令走常规追加。
+- Leader 同段共用一次数据同步，跨段逐段同步。首批实际合并后日志会出现 `wal_group_commit first_batch_records=N`。仍须经 NuRaft 提交和本地应用才返回成功。Follower 仍逐条同步。
+- 默认路径读取已发布的日志起点、尾部和任期时不等待追加刷盘。组提交模式为避免配置日志插入批内，使用 NuRaft 单锁，慢刷盘仍可能阻塞心跳并触发换主。建议先在目标磁盘上对照验证再启用。
+
+可用 `ctest --preset release -R 'three_node_group_commit|recovery_.*_slow|recovery_group_' --no-tests=error --output-on-failure` 复验。三节点测试使用实际服务端，故障注入使用隔离测试节点。
 
 **磁盘兼容性**　当前使用 `state_db` v3 和 WAL v2。旧版业务库缺少来源与已应用前缀证明，启动时拒绝打开，不自动升级。保留旧目录，需要恢复时从完整且可信的命令序列重建并核对，不能仅替换单个目录。
 
@@ -116,6 +127,14 @@ ASan 测试节点对 brpc 1.18.0 的 bthread 键表池使用对象级 LSan 标�
 
 [压测构建、短跑与完整实验](tests/bench/README.md) 使用独立的 `kv_bench` 客户端。记录日志读和同步写吞吐、逻辑请求延迟、错误及资源占用。杀主测试逐笔核对已确认写，并在旧节点重新入群后比对三副本。压测目标默认关闭。
 
+2026-12 的单机三进程实验使用 8 个逻辑 CPU 和共享磁盘。原版 `e7209d3` 的 21 轮稳态测试中有 7 轮出现失败。5 轮杀主后逐键核对 41,464 条已确认写，未发现丢失，另有 76 条写入结果未知。分块读取等改动后沿用旧客户端复测 Put 并发 1、8、32，各跑一轮，689,036 次请求均成功。Put-32 的 P99.9 仍达 598 ms。复测没有覆盖读、混合负载和杀主恢复。
+
+## M5 WAL 优化与接入边界
+
+- [独立 WAL 实验](tests/bench/README.md#独立-wal-组提交实验) 测量批量上限对同步次数和吞吐的影响。生产路径仍由 [DiskLogStore](src/raft/disk_log_store.cpp) 同步追加，NuRaft 判定提交。
+- [同步边界测试](tests/unit/disk_log_sync_test.cpp) 在 Release 构建中拦截刷盘，验证复制读取不会提前获得记录，注入 EIO 后追加失败且索引不前进。
+- [多日志探针](tests/m0/raft_probe.cpp) 验证 NuRaft 3.0.0 对一批日志逐条预提交和应用，最终回调只返回末条结果。接入前需验证每条请求与本地应用结果的关联，覆盖换主、超时及关闭。单节点内存探针无法验证多数派持久化。
+
 ## V4 依赖与 M0 验证
 
 C++17 的 M0 验收程序位于 `tests/m0`，默认关闭。需要本地安装前缀 `third_party/install` 中的 brpc 1.18.0、RocksDB 10.6.2、NuRaft 3.0.0，以及 `third_party/NuRaft-3.0.0/examples` 源码。本机验证使用 Protobuf 3.6.1。自定义位置可设置 `STATEKV_DEPS` 和 `NURAFT_EXAMPLES`。
@@ -132,7 +151,7 @@ ctest --test-dir build/release -R 'statekv_m0' -V
 
 ## 构建
 
-需要 Linux、支持 C++17 和 Sanitizer 的编译器、CMake 3.20+、Ninja、OpenSSL 开发库（≥ 1.1.1，系统库，不放入本地前缀）、pkg-config 和 Python 3.8+。默认开启 V4 目标，需要本地依赖前缀 `third_party/install` 中的 Protobuf 3.6.1、RocksDB 10.6.2、brpc 1.18.0、NuRaft 3.0.0 和 GoogleTest；不安装依赖时可用 `-DSTATEKV_BUILD_V4=OFF` 只构建公共基础库。brpc 集成测试和三节点集群测试在 ASan/UBSan 与 Release 下构建运行；TSan 只覆盖自有线程模块与 M0 验收，原因见 `AGENTS.md` 与本地 `docs/M1-progress.md`。
+需要 Linux、支持 C++17 和 Sanitizer 的编译器、CMake 3.20+、Ninja、OpenSSL 开发库（≥ 1.1.1，系统库，不放入本地前缀）、pkg-config 和 Python 3.8+。默认开启 V4 目标，需要本地依赖前缀 `third_party/install` 中的 Protobuf 3.6.1、RocksDB 10.6.2、brpc 1.18.0、NuRaft 3.0.0 和 GoogleTest；不安装依赖时可用 `-DSTATEKV_BUILD_V4=OFF` 只构建公共基础库。brpc 集成测试和三节点集群测试在 ASan/UBSan 与 Release 下构建运行；TSan 只覆盖自有线程模块与 M0 验收，原因见本地 `knowledge/rules.md` §4 与本地 `docs/M1-progress.md`。
 
 ```bash
 git clone --branch dev_zjh https://github.com/yishian6/StateKV.git
@@ -179,7 +198,7 @@ Release 在测试节点中包装系统调用，模拟 WAL 写入、日志与清�
 | [tests/m0/](tests/m0/) | M0 依赖集成验收 |
 | `docs/` | 本地设计、验收与排错记录，当前不入库 |
 
-V4 的 `src/client` 与其余测试目录会在 M3–M4 逐步建立。
+客户端和压测程序位于 [apps/](apps/)，短历史检查位于 [tests/history/](tests/history/)。
 
 ## 持续集成与发布
 

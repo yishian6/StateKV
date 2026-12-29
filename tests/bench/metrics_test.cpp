@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <thread>
 #include "metrics.h"
+#include "retry.h"
 
 namespace bench {
 TEST(Metrics, StartAndCompletionWindowsDiffer) {
@@ -55,3 +56,15 @@ TEST(Metrics, EmptyAndOutOfRange) {
     EXPECT_EQ(0, h.data->total_count);
 }
 } // namespace bench
+
+TEST(RetryRoute, FreshHintIsImmediateAndCyclesBackOffWithinBudget) {
+    const auto fresh = bench::redirect(0, 3, 1, 0, 2000000);
+    EXPECT_EQ(fresh.node, 2);
+    EXPECT_EQ(fresh.delay_us, 0);
+    EXPECT_EQ(bench::redirect(0, 0, 1, 0, 2000000).delay_us, 5000);
+    const auto cycle = bench::redirect(2, 1, 5, 1, 2000000);
+    EXPECT_EQ(cycle.node, 1);
+    EXPECT_EQ(cycle.delay_us, 10000);
+    EXPECT_EQ(bench::redirect(1, 2, 2, 1, 137).delay_us, 137);
+    EXPECT_EQ(bench::redirect(1, 4, 2, 99, -1).delay_us, 0);
+}

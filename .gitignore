@@ -7,3 +7,5 @@
 .vscode
 .tools/
 third_party/
+.agents
+/knowledge/
