@@ -8,31 +8,29 @@ bash run.sh smoke
 bash run.sh quick
 ```
 
-check 验证文件和运行库。smoke 默认两个逻辑 CPU，四组各采样 3 秒。quick 默认从允许集合选 8 个逻辑 CPU，优先不同物理核，固定亲和性，非独占，nice +10。可用第二个参数调整数量。按 Ctrl+C 中止，失败现场保留在 results 下。每次启动新建目录。
+check 验证文件和运行库。smoke 默认两个逻辑 CPU，三组各采样 3 秒。quick 默认从允许集合选 8 个逻辑 CPU，优先不同物理核，固定亲和性，非独占，nice +10。可用第二个参数调整数量。按 Ctrl+C 中止，失败现场保留在 results 下。每次启动新建目录。
 
-quick 预计 20–35 分钟。修复版 M4 预填充 10 万键并核对三副本，逐轮复制该基线。每个并发度对比 M4 复测版、M5 默认、M5 --single-mutex 单锁逐条、M5 --group-commit。共用 M5 客户端，16 B 键、256 B 值、Put 并发 1/8/32，各预热 10 秒采样 80 秒。四组均加载包内计数库，调用原始同步函数。每轮顺序轮换，单轮诊断不用于正式容量验收。
+quick 预填充 10 万键并核对三副本，逐轮复制基线。使用同一服务端对照默认双锁、单锁逐条和组提交。16 B 键、256 B 值，Put 并发 1/8/32，各预热 10 秒采样 80 秒。各组均加载包内计数库，调用原始同步函数。轮换运行顺序，单轮诊断不用于正式容量验收。
 
-每轮 sync.json 保存采样窗内初始主节点 WAL 同步次数及受理批大小分布。大小 1 表示单条，M4 无批次计数。换主轮次不可用于比较。
+每轮 sync.json 保存采样窗内初始主节点 WAL 同步次数及受理批大小分布。大小 1 表示单条。换主轮次不可用于比较。
 
 完成后查看 results/quick-*/report.md，回传对应 quick-*.tar.gz 即可。结果包包含机器信息、配置、命令参数、服务日志、各轮计数和直方图，不含预填充数据库。
 
-## M5-D 快照对照
+## 快照观测
 
-包含 statekv-server-m5c 的双版本包支持 `bash run.sh snapshot 8`。同一份 M5-C 预填充的 10 万键基线，M5-C 和 M5-D 各跑三轮 Put-32，交替先后顺序，每轮预热 10 秒采样 80 秒。仅使用默认逐条同步。约需 12–20 分钟。检查 report.md 中的失败、换主、P99.9 和低吞吐秒。换主或没有快照的轮次不用于快照收益判断。
-
-各轮 snapshot.json 保存初始主节点采样内开始的快照、各阶段中位数和低吞吐秒。重叠计算包含从预热跨入采样的快照。M5-D 的 previous_us 包含旧代校验，checkpoint_us 包含目录准备及 Checkpoint 创建，verify_us 为新副本只读校验，inventory_us 包含文件清点、CRC 和文件同步，manifest_us 包含目录同步及清单发布，sender_us 包含发送端打开和复核。上述阶段位于 publish_us 内。callback_us 包含压缩，三节点日志中的 raft_compact 另记边界准备与 WAL 重写耗时。
+各轮 snapshot.json 保存初始主节点采样内开始的快照、各阶段中位数和低吞吐秒。重叠计算包含从预热跨入采样的快照。previous_us 包含旧代校验，checkpoint_us 包含目录准备及 Checkpoint 创建，verify_us 为新副本只读校验，inventory_us 包含文件清点、CRC 和文件同步，manifest_us 包含目录同步及清单发布，sender_us 包含发送端打开和复核。上述阶段位于 publish_us 内。callback_us 包含压缩，三节点日志中的 raft_compact 另记边界准备与 WAL 重写耗时。
 
 ## 单条提案分段计时
 
-仓库根目录执行以下命令，第三个打包参数 profile 使用独立诊断构建。运行时仅 trace 组开启事件采集。普通构建默认关闭 STATEKV_WRITE_TRACE。
+仓库根目录执行以下命令，第二个打包参数 profile 使用独立诊断构建。运行时仅 trace 组开启事件采集。普通构建默认关闭 STATEKV_WRITE_TRACE。
 
 ```bash
 cmake --preset release -B build/write-trace -DSTATEKV_WRITE_TRACE=ON -DSTATEKV_BUILD_BENCH=ON
 cmake --build build/write-trace -j2
-bash tests/bench/package_compare.sh build/archives/m4/statekv-m46-recheck '' profile
+bash tests/bench/package_compare.sh build/archives/m4/statekv-m46-recheck profile
 ```
 
-解压后运行 `bash run.sh profile-smoke 2` 验证关联，或 `bash run.sh profile 8` 跑 Put-8、Put-32、Mixed-32（约八成 Get）。各跑一次关闭和开启采集的对照，默认逐条同步。每个节点的计数库最多分配 600 万条事件，约 192 MB，仅初始 Leader 记录。节点退出时保存 .events，若采集超限则该轮失败。可在包内执行 `python3 tests/bench/write_trace.py results/对应目录` 重算。
+解压后运行 `bash run.sh profile-smoke 2` 仅用 Put-3 验证关联，或 `bash run.sh profile 8` 跑 Put-8、Put-32、Mixed-32（约八成 Get）。各跑一次关闭和开启采集的对照，默认逐条同步。每个节点的计数库最多分配 600 万条事件，约 192 MB，仅初始 Leader 记录。节点退出时保存 .events，若采集超限则该轮失败。可在包内执行 `python3 tests/bench/write_trace.py results/对应目录` 重算。
 
 各 trace 轮的 stages.json 按入队时间选择请求，分 steady 和 snapshot（从入队到队列完成与主节点快照发布或回调区间重叠）。统计均值、P50、P95、P99、P99.9。时间单位为微秒，queue_depth 是入队后条数。混合负载的分段分布包含读写，客户端各自延迟见 summary.json。
 
@@ -57,7 +55,7 @@ cmake --build build/release --target apply_bench -j2
 taskset -c 0,1 nice -n 10 build/release/tests/bench/apply_bench ./apply-results > apply.csv
 ```
 
-使用 32 个模拟客户端顺序号、4096 个循环覆盖的 16 字节键、256 字节值。单线程预先构造 Put，1 条走 apply，4/8/16/32 条走 applyBatch。每档三轮轮换次序，独立建库，预热 1024 条，计时 16384 条。每条校验状态和版本，关闭重新打开后核对进度、日志前缀和最后一条的去重结果。任一失败则退出，未完成的 CSV 不用于汇总。
+使用 32 个模拟客户端顺序号、4096 个循环覆盖的 16 字节键、256 字节值。单线程预先构造 Put，1 条走 apply，4/8/16 条走 applyBatch。每档三轮轮换次序，独立建库，预热 1024 条，计时 16384 条。每条校验状态和版本，关闭重新打开后核对进度、日志前缀和最后一条的去重结果。任一失败则退出，未完成的 CSV 不用于汇总。
 
 qps 和 us_per_op 按命令计，batch_p99_us 是整批调用及结果检查时间的 P99。sync_us_per_op 为本线程同步耗时除以命令数。此测量没有等待组批、NuRaft、RPC、快照或三节点争盘，不代表线上吞吐和客户端延迟。
 
@@ -70,9 +68,9 @@ bash patches/build_apply.sh
 cmake --preset release -B build/apply -DSTATEKV_BATCH_APPLY=ON -DSTATEKV_BUILD_M0=ON -DSTATEKV_BUILD_BENCH=ON
 cmake --build build/apply -j2
 ctest --test-dir build/apply --no-tests=error --output-on-failure
-bash tests/bench/package_compare.sh build/archives/m4/statekv-m46-recheck '' apply
+bash tests/bench/package_compare.sh build/archives/m4/statekv-m46-recheck apply
 ```
 
-在解压出的 statekv-apply 目录执行 bash run.sh apply 8。单个二进制依次轮换 --apply-batch 1、4、8 的次序，覆盖 Put-8、Put-32、Mixed-32。参数是上限，默认 1，不等待凑批。每轮 sync.json 的 applied 为采样窗内初始主节点成功应用的批大小与次数，不包含配置项。batches 仍指提案批次。应用对照表的合批占比按进入多条批次的业务日志数除以应用日志总数计算，均批大小含单条。仅在无换主时比较。每条件一次只能作为初筛。apply-smoke 2 用于短测。
+在解压出的 statekv-apply 目录执行 bash run.sh apply 8。单个二进制依次轮换 --apply-batch 1、4、8、16 的次序，覆盖 Put-8、Put-32、Mixed-32。参数是上限，默认 1，不等待凑批。每轮 sync.json 的 applied 为采样窗内初始主节点成功应用的批大小与次数，不包含配置项。batches 仍指提案批次。应用对照表的合批占比按进入多条批次的业务日志数除以应用日志总数计算，均批大小含单条。仅在无换主时比较。每条件一次只能作为初筛。apply-smoke 2 仅用 Put-3 检查各档能否正常运行。
 
 NuRaft 仅从已提交且已预提交的连续业务日志取批，遇到配置项停止。批内同步写完成后按原索引分发结果，应用循环在批末更新进度并检查快照。暂停和自动快照检查最多后移至该批末尾。原版服务不支持此参数。不要对多条应用启用单条路径的 write_trace.py。

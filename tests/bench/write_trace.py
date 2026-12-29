@@ -158,5 +158,6 @@ def analyze(out):
 
 if __name__ == "__main__":
     root = Path(sys.argv[1])
-    for workload in ("put-8", "put-32", "mixed-32"):
+    workloads = ("put-3",) if (root / "trace-put-3").is_dir() else ("put-8", "put-32", "mixed-32")
+    for workload in workloads:
         analyze(root / f"trace-{workload}")

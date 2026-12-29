@@ -12,9 +12,9 @@ for b in build/release/statekv-* build/release/tests/{bench/*,cluster/*} lib/cou
 done
 mode=${1:-check}
 case "$mode" in
-  check|quick|snapshot|profile|apply) count=${2-8};;
+  check|quick|profile|apply) count=${2-8};;
   smoke|profile-smoke|apply-smoke) count=${2-2};;
-  *) echo "bash run.sh check|smoke|quick|snapshot|profile|profile-smoke|apply|apply-smoke [CPU数量]"; exit 2;;
+  *) echo "bash run.sh check|smoke|quick|profile|profile-smoke|apply|apply-smoke [CPU数量]"; exit 2;;
 esac
 (( $# <= 2 )) || exit 2
 [[ $count =~ ^[1-9][0-9]{0,5}$ ]] || { echo "CPU 数量必须为正整数" >&2; exit 2; }

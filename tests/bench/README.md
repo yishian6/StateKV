@@ -69,8 +69,8 @@ done
 - `GroupCommitWriter` 独占一个 WAL，等待队列最多 128 条、载荷合计 1 MiB。单批最多 32 条、载荷合计 256 KiB。200 微秒从最早请求入队起算，只约束主动凑批，低负载无需下一条请求唤醒。关闭时停止接入并排空。
 - 同段记录共享数据同步，封口前先同步旧段。每条记录仍有独立索引和 CRC。跨段失败后可能恢复出完整前缀，失败批次不会返回成功索引。不要将本实验视作 NuRaft 复制或多数派确认的证明。
 
-## M5 快速对照包
+## 三节点快速对照包
 
-在仓库根目录用最新 Release 构建（含 bench）执行 `bash tests/bench/package_compare.sh`。打包机需要 gcc、strip、patchelf 和已解压的 M4 修复版运行包（默认 `build/archives/m4/statekv-m46-recheck`，也可用首个参数指定）。历史包保存在本地 M4 归档，未纳入 Git。请先核对归档和构建版本，脚本直接使用 build/release 现有产物。
+在仓库根目录用最新 Release 构建（含 bench）执行 `bash tests/bench/package_compare.sh`。打包机需要 gcc、strip、patchelf 和包含 lib、licenses 及 SHA256SUMS 的已解压运行包（默认 `build/archives/m4/statekv-m46-recheck`，也可用首个参数指定）。仅复用依赖与许可文件，无需打包历史服务端。第二个参数可选 quick（默认）、profile 或 apply，旧版双版本 snapshot 模式已移除。请先核对归档和构建版本，脚本直接使用 build/release 现有产物。
 
-上传 `build/dist/statekv-m5-compare.tar.gz` 和同名 .sha256 文件。服务器无需编译。用法见 [快速对照](compare.md)。仅在诊断包的服务端进程加载 WAL 同步计数库，常规构建和原 B2 流程不受影响。
+上传 `build/dist/statekv-quick.tar.gz` 和同名 .sha256 文件。服务器无需编译。用法见 [快速对照](compare.md)。仅在诊断包的服务端进程加载 WAL 同步计数库，常规构建和原 B2 流程不受影响。

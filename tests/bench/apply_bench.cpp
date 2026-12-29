@@ -6,6 +6,7 @@
 #include <chrono>
 #include <filesystem>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <vector>
 
@@ -108,10 +109,10 @@ int main(int argc, char** argv) {
         check(Machine::extendPrefix(prefix, i + 1, 1, false, command(i)));
     }
     std::cout << "width,qps,us_per_op,batch_p99_us,fdatasync_count,sync_us_per_op" << std::endl;
-    for (int offset : {0, 2, 4}) {
-        for (int i = 0; i < 5; ++i) {
-            const int widths[] = {1, 4, 8, 16, 32};
-            const auto width = widths[(offset + i) % 5];
+    constexpr int widths[] = {1, 4, 8, 16};
+    for (size_t offset : {0, 1, 2}) {
+        for (size_t i = 0; i < std::size(widths); ++i) {
+            const auto width = widths[(offset + i) % std::size(widths)];
             run(std::string(argv[1]) + "/" + std::to_string(offset) + "-" +
                 std::to_string(width), width, prefix);
         }
