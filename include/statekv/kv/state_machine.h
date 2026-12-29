@@ -13,12 +13,14 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "statekv/common/status.h"
 #include "statekv/common/types.h"
 
 namespace rocksdb {
 class DB;
+class WriteBatch;
 }
 
 namespace statekv {
@@ -93,6 +95,21 @@ public:
      */
     StatusOr<ApplyResult> apply(Index index, const std::string& command, Term term = 0);
 
+    /** @brief 由上层确认已提交的连续业务日志，不能跨越配置项。 */
+    struct Committed {
+        Index index;
+        Term term;
+        std::string bytes;
+    };
+    static constexpr std::size_t kMaxApplyBatch = 32;
+
+    /**
+     * @brief 单所有者按序应用 1 至 32 条日志，批内读可见前序变更。
+     * @return 同步原子写成功后按输入顺序返回结果。内部失败不发布结果，
+     *         调用者必须停止应用并在恢复时重新核验进度。
+     */
+    StatusOr<std::vector<ApplyResult>> applyBatch(const std::vector<Committed>& entries);
+
     /**
      * @brief 为没有业务载荷的已提交日志（如 Raft 配置项）推进应用进度。
      * @param index 必须等于当前 applied_index + 1。
@@ -129,6 +146,10 @@ public:
 
 private:
     KVStateMachine(std::unique_ptr<rocksdb::DB> db, Options options);
+
+    /// 单次同步写入业务变更、去重和最终进度，成功后才发布内存状态。
+    Status persist(rocksdb::WriteBatch& batch, Index index, const Prefix& prefix,
+                   std::uint64_t clients);
 
     std::unique_ptr<rocksdb::DB> db_;
     std::size_t max_clients_;

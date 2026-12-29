@@ -12,6 +12,7 @@ from pathlib import Path
 from cluster_test import drop_reply, free_ports, wait_tcp, write_config
 
 server, cli, scenario = sys.argv[1:4]
+apply_batch = sys.argv[-1] == "--apply-batch"
 root = Path(tempfile.mkdtemp(prefix="skv-" + scenario + "-"))
 ports = free_ports()
 config = write_config(root, ports)
@@ -22,7 +23,8 @@ def start(i, wait=True, init=False):
     batch_fault_mode = scenario.startswith(("batch_", "group_"))
     with (root / f"{i}.log").open("ab") as log:
         nodes[i] = subprocess.Popen(
-            [server, "--config", config, "--node", str(i)] + (["--init"] if init else []), stdout=log, stderr=log,
+            [server, "--config", config, "--node", str(i)] + (["--init"] if init else [])
+            + (["--apply-batch", "8"] if apply_batch else []), stdout=log, stderr=log,
             env=dict(os.environ, SKV_FAULT="batch" if batch_fault_mode else scenario,
                      SKV_BATCH_FAULT=scenario if batch_fault_mode or scenario == "single_slow" else "",
                      SKV_TRIGGER=str(root / str(i))))
@@ -632,6 +634,9 @@ def batch_probe(primary, base):
     # 三个操作互不依赖，任何排队顺序都应得到不同的结果。
     log_path = root / f"{primary}.log"
     before = log_path.read_text()
+    if scenario == "batch_apply_snapshot":
+        # 11–13 同批，触发点 12 只能在完整批次持久化后的 13 发布。
+        assert advance(primary, 10) == 10
     if scenario == "group_drain":
         assert "group_probe" not in before  # 单独提交的 base 走原路径。
     (root / str(primary)).touch()
@@ -650,6 +655,36 @@ def batch_probe(primary, base):
                 (root / f"{primary}.release").touch()
         created, conflict, read = [f.result() for f in futures]
     log = (root / f"{primary}.log").read_text()
+    if scenario in ("batch_apply_crash", "batch_apply_error"):
+        assert all(not r.stdout.startswith(("KV_STATUS_OK", "KV_STATUS_CONFLICT"))
+                   for r in (created, conflict, read)), (created, conflict, read)
+        code = nodes.pop(primary).wait(timeout=5)
+        if scenario == "batch_apply_crash":
+            assert code == 87 and (root / f"{primary}.crashed").exists()
+            assert re.search(r"apply_probe first=\d+ count=3", log), log
+        else:
+            assert code != 0 and (root / f"{primary}.eio").exists(), log
+        replacement = leader()
+        written = revision(ok(replacement, "get", "new-key"))
+        verify(replacement, "new-key", written)
+        start(primary)
+        kill(replacement)
+        verify(leader(), "new-key", written)
+        return
+    if scenario == "batch_apply_snapshot":
+        await_compaction(primary, 9)
+        # 压缩先发布 WAL 边界，快照回调返回后才打印最终结果。
+        deadline = time.monotonic() + 5
+        while True:
+            log = log_path.read_text()
+            assert nodes[primary].poll() is None and "index=12 ok=" not in log, log
+            if "index=13 ok=1" in log:
+                break
+            assert time.monotonic() < deadline, log
+            time.sleep(0.01)
+        assert "apply_probe first=11 count=3" in log, log
+    if apply_batch:
+        assert re.search(r"apply_probe first=\d+ count=3", log), log
     assert "batch_probe bound=3 valid=1" in log
     if scenario in ("group_mixed", "group_drain", "group_config"):
         assert "group_probe records=3 " in log
@@ -669,6 +704,11 @@ def batch_probe(primary, base):
     again = call(replacement, *args[1])
     assert again.stdout.startswith("KV_STATUS_CONFLICT") and revision(again.stdout) == base, again
     verify(replacement, "base", base)
+    if scenario == "batch_apply_snapshot":
+        start(primary)
+        await_record(primary, "new-key")
+        kill(replacement)
+        verify(leader(), "new-key", written)
 
 
 def run():
@@ -678,7 +718,8 @@ def run():
     base = revision(ok(primary, *put("base")))
     for i in nodes:
         await_record(i, "base")
-    if scenario in ("batch", "group_mixed", "group_drain", "group_config"):
+    if scenario in ("batch", "batch_apply_crash", "batch_apply_error", "batch_apply_snapshot",
+                    "group_mixed", "group_drain", "group_config"):
         return batch_probe(primary, base)
     if scenario in ("single_slow", "batch_slow", "group_slow"):
         return slow_sync(primary, base)

@@ -86,6 +86,11 @@ int __wrap_fdatasync(int fd) {
     // 只计数提案线程在本次共享批内实际发出的同步。故障标记由控制进程指定节点。
     if (statekv::activeGroup) ++statekv::activeGroup->syncs;
     const char* batch = std::getenv("SKV_BATCH_FAULT");
+    if (batch && std::strcmp(batch, "batch_apply_error") == 0 &&
+        hit(fd, "batch", "/state_db/", true, ".hit", ".eio")) {
+        errno = EIO;
+        return -1;
+    }
     const bool armed = batch && *batch;
     const bool tail = armed && std::strcmp(batch, "batch_tail") == 0;
     const bool single = armed && std::strcmp(batch, "single_slow") == 0;
