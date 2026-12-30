@@ -108,7 +108,7 @@ struct ClientRecord {
     ApplyResult result;
 };
 
-Status checkpointFailure(const rocksdb::Status& status) {
+Status storageFailure(const rocksdb::Status& status) {
     return status.IsCorruption() ? Status::Corruption : Status::Unavailable;
 }
 
@@ -240,6 +240,36 @@ Status ReadValue(ReadView db, std::string_view key, ValueEntry& entry, bool& fou
         return status;
     }
     return DecodeValue(bytes, entry) ? Status::Ok : Status::Corruption;
+}
+
+StatusOr<std::vector<ApplyResult>> ReadValues(rocksdb::DB& db,
+        const std::vector<std::string_view>& keys, Index boundary) {
+    using Result = StatusOr<std::vector<ApplyResult>>;
+    std::vector<std::string> encoded;
+    encoded.reserve(keys.size());
+    for (const auto key : keys) encoded.push_back(DataKey(key));
+    std::vector<rocksdb::Slice> slices;
+    slices.reserve(keys.size());
+    for (const auto& key : encoded) slices.emplace_back(key);
+
+    std::vector<rocksdb::PinnableSlice> values(keys.size());
+    std::vector<rocksdb::Status> statuses(keys.size());
+    db.MultiGet({}, db.DefaultColumnFamily(), keys.size(), slices.data(), values.data(), statuses.data());
+    std::vector<ApplyResult> results;
+    results.reserve(keys.size());
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        if (statuses[i].IsNotFound()) {
+            results.push_back({Status::NotFound, {}, 0, 0});
+            continue;
+        }
+        if (!statuses[i].ok()) return Result(storageFailure(statuses[i]));
+        ValueEntry entry;
+        if (!DecodeValue({values[i].data(), values[i].size()}, entry) || entry.revision > boundary) {
+            return Result(Status::Corruption);
+        }
+        results.push_back({Status::Ok, std::move(entry.value), entry.revision, 0});
+    }
+    return Result(std::move(results));
 }
 
 Status ReadClientRecord(ReadView db, std::string_view client_id, ClientRecord& record,
@@ -389,9 +419,9 @@ Status KVStateMachine::createCheckpoint(Index expected, const std::string& path,
     rocksdb::Checkpoint* raw = nullptr;
     const auto created = rocksdb::Checkpoint::Create(db_.get(), &raw);
     std::unique_ptr<rocksdb::Checkpoint> checkpoint(raw);
-    if (!created.ok()) return checkpointFailure(created);
+    if (!created.ok()) return storageFailure(created);
     const auto saved = checkpoint->CreateCheckpoint(path);
-    if (!saved.ok()) return checkpointFailure(saved);
+    if (!saved.ok()) return storageFailure(saved);
 
     const auto start = std::chrono::steady_clock::now();
     const auto status = verifyCheckpoint(path, expected, prefix_);
@@ -408,13 +438,13 @@ static Status verifyCopy(const std::string& path, Index expected,
     // 只读复核，避免正常打开流程在副本缺失时初始化空库。
     std::unique_ptr<rocksdb::DB> copy;
     const auto opened = rocksdb::DB::OpenForReadOnly(rocksdb::Options(), path, &copy);
-    if (!opened.ok()) return checkpointFailure(opened);
+    if (!opened.ok()) return storageFailure(opened);
     const auto verified = copy->VerifyChecksum(rocksdb::ReadOptions());
-    if (!verified.ok()) return checkpointFailure(verified);
+    if (!verified.ok()) return storageFailure(verified);
     std::string meta;
     const auto read = copy->Get(rocksdb::ReadOptions(), MetaKey(), &meta);
     if (read.IsNotFound()) return Status::Corruption;
-    if (!read.ok()) return checkpointFailure(read);
+    if (!read.ok()) return storageFailure(read);
     Index index = 0;
     std::uint64_t clients = 0;
     KVStateMachine::Prefix stored{};
@@ -478,6 +508,24 @@ Status KVStateMachine::activateCheckpoint(Options options, Index expected, const
     prefix_ = prefix;
     client_count_ = copy.client_count_;
     return Status::Ok;
+}
+
+StatusOr<KVStateMachine::AppliedRead> KVStateMachine::readApplied(
+        Index minimum_index, const std::vector<std::string_view>& keys) const {
+    using Result = StatusOr<AppliedRead>;
+    if (!minimum_index || keys.empty() || keys.size() > kMaxReadBatch) {
+        return Result(Status::InvalidRequest);
+    }
+    for (const auto key : keys) {
+        if (key.empty() || key.size() > kMaxKeyBytes) return Result(Status::InvalidRequest);
+    }
+    const auto boundary = applied_index_;
+    if (boundary < minimum_index) return Result(Status::Busy);
+
+    // 所有者串行调用，MultiGet 期间不会换库或推进边界。
+    auto results = ReadValues(*db_, keys, boundary);
+    if (results.status() != Status::Ok) return Result(results.status());
+    return Result(AppliedRead{boundary, std::move(results).value()});
 }
 
 namespace {

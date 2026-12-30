@@ -632,4 +632,85 @@ TEST(StateMachineBatch, EnforcesBoundsAndByteLimit) {
     EXPECT_EQ(db->appliedIndex(), 0U);
 }
 
+TEST(StateMachineRead, ReadsOneAppliedBoundaryWithoutWriting) {
+    TempDir dir;
+    unsigned writes = 0;
+    auto db = Open(dir.path() + "/db", 1, [&] {
+        ++writes;
+        return Status::Ok;
+    });
+    const std::string binary_key("k\0b", 3);
+    const auto put = Encode(MakeCommand(Command::OP_PUT, binary_key, "value", "c", 1));
+    const auto remove = Encode(MakeCommand(Command::OP_DELETE, "old", "", "c", 3));
+    const auto old = Encode(MakeCommand(Command::OP_PUT, "old", "old-value", "c", 2));
+    EXPECT_EQ(db->readApplied(1, {binary_key}).status(), Status::Busy);
+    ASSERT_EQ(db->applyBatch({{1, 1, put}, {2, 1, old}, {3, 1, remove}}).status(), Status::Ok);
+    const auto prefix = db->appliedPrefix();
+    const auto read = db->readApplied(2, {binary_key, "old", binary_key});
+    ASSERT_EQ(read.status(), Status::Ok);
+    EXPECT_EQ(read.value().applied_index, 3U);
+    const auto& values = read.value().results;
+    ASSERT_EQ(values.size(), 3U);
+    EXPECT_EQ(values[0].status, Status::Ok);
+    EXPECT_EQ(values[0].value, "value");
+    EXPECT_EQ(values[0].revision, 1U);
+    EXPECT_EQ(values[1].status, Status::NotFound);
+    EXPECT_EQ(values[1].revision, 0U);
+    EXPECT_EQ(values[2].value, "value");
+    EXPECT_EQ(values[2].revision, 1U);
+    EXPECT_EQ(db->readApplied(4, {binary_key}).status(), Status::Busy);
+    EXPECT_EQ(db->readApplied(0, {binary_key}).status(), Status::InvalidRequest);
+    EXPECT_EQ(db->readApplied(3, {}).status(), Status::InvalidRequest);
+    EXPECT_EQ(db->readApplied(3, {binary_key, ""}).status(), Status::InvalidRequest);
+    EXPECT_EQ(db->readApplied(3, {std::string(257, 'x')}).status(), Status::InvalidRequest);
+    const std::vector<std::string_view> too_many(KVStateMachine::kMaxReadBatch + 1, binary_key);
+    EXPECT_EQ(db->readApplied(3, too_many).status(), Status::InvalidRequest);
+    EXPECT_EQ(db->appliedIndex(), 3U);
+    EXPECT_EQ(db->appliedPrefix(), prefix);
+    EXPECT_EQ(writes, 1U);
+}
+
+TEST(StateMachineRead, UsesActivatedCheckpointAndKeepsPreviousResults) {
+    TempDir dir;
+    auto live = Open(dir.path() + "/live");
+    auto source = Open(dir.path() + "/source");
+    const auto first = MakeCommand(Command::OP_PUT, "k", "before", "c", 1);
+    ASSERT_EQ(Apply(*live, 1, first).status, Status::Ok);
+    ASSERT_EQ(Apply(*source, 1, first).status, Status::Ok);
+    ASSERT_EQ(Apply(*source, 2, MakeCommand(Command::OP_PUT, "k", "after", "c", 2)).status,
+              Status::Ok);
+    const auto before = live->readApplied(1, {"k"});
+    ASSERT_EQ(before.status(), Status::Ok);
+    KVStateMachine::Options incoming;
+    incoming.db_path = dir.path() + "/incoming";
+    const auto prefix = source->appliedPrefix();
+    ASSERT_EQ(source->createCheckpoint(2, incoming.db_path), Status::Ok);
+    EXPECT_EQ(live->readApplied(2, {"k"}).status(), Status::Busy);
+    ASSERT_EQ(live->activateCheckpoint(incoming, 2, prefix), Status::Ok);
+    const auto after = live->readApplied(2, {"k"});
+    ASSERT_EQ(after.status(), Status::Ok);
+    EXPECT_EQ(after.value().applied_index, 2U);
+    EXPECT_EQ(after.value().results.at(0).value, "after");
+    EXPECT_EQ(after.value().results.at(0).revision, 2U);
+    EXPECT_EQ(before.value().results.at(0).value, "before");
+    EXPECT_EQ(before.value().results.at(0).revision, 1U);
+}
+
+TEST(StateMachineRead, LegacyNoopPreservesProgressAcrossRestart) {
+    TempDir dir;
+    auto db = Open(dir.path());
+    const auto put = Encode(MakeCommand(Command::OP_PUT, "k", "before", "c", 1));
+    // 旧版 NOOP 的字段 8 包含两个长度前缀编码的键。
+    const auto legacy = Encode(MakeCommand(Command::OP_NOOP)) + "\x42\x01k\x42\x01x";
+    ASSERT_EQ(db->applyBatch({{1, 1, put}, {2, 1, legacy}}).status(), Status::Ok);
+    db.reset();
+    db = Open(dir.path());
+    ASSERT_EQ(db->appliedIndex(), 2U);
+    const auto after = db->readApplied(2, {"k", "x"});
+    ASSERT_EQ(after.status(), Status::Ok);
+    EXPECT_EQ(after.value().results.at(0).value, "before");
+    EXPECT_EQ(after.value().results.at(0).revision, 1U);
+    EXPECT_EQ(after.value().results.at(1).status, Status::NotFound);
+}
+
 }  // namespace

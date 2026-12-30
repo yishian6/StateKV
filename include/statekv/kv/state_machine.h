@@ -110,6 +110,24 @@ public:
      */
     StatusOr<std::vector<ApplyResult>> applyBatch(const std::vector<Committed>& entries);
 
+    static constexpr std::size_t kMaxReadBatch = 32;
+    struct AppliedRead {
+        Index applied_index;
+        std::vector<ApplyResult> results;
+    };
+
+    /**
+     * @brief 在一个已应用的边界按入参顺序读取一批键。
+     * @param minimum_index 调用方通过共识确定的非零安全索引。
+     * @param keys 1 至 32 个业务键，允许重复。
+     * @return 本地进度不足时返回 Busy，缺失键在批内返回 NotFound。
+     *         参数非法或存储读取失败时整批返回错误。
+     * @note 仅由状态机所有者调用，与 apply 和快照安装串行。返回值持有数据副本。
+     *       此接口只校验本地进度，上层负责证明读取资格。
+     */
+    StatusOr<AppliedRead> readApplied(Index minimum_index,
+                                     const std::vector<std::string_view>& keys) const;
+
     /**
      * @brief 为没有业务载荷的已提交日志（如 Raft 配置项）推进应用进度。
      * @param index 必须等于当前 applied_index + 1。

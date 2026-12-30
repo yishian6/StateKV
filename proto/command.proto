@@ -19,6 +19,9 @@ message Command {
   string client_id = 5;
   uint64 request_id = 6;
   uint64 expected_revision = 7;
+  // 历史 OP_NOOP 的读键仅用于临时响应，回放时忽略。
+  reserved 8;
+  reserved "read_keys";
 }
 
 // apply 返回给提案方的结果，仅用于进程间传递，不写入 Raft 日志。

@@ -33,6 +33,25 @@ TEST(ProposalQueue, DrainOnlyTakesReadyPrefixAndRetainsQuota) {
     EXPECT_TRUE(queue.drainAfter(tail).empty());
 }
 
+TEST(ProposalQueue, SeparateReadsShareQuotaAndLeaveWritesAvailable) {
+    ProposalQueue queue({3, 12}, 5s, true);
+    ASSERT_EQ(queue.submit("r1", {}, true), Status::Ok);
+    ASSERT_EQ(queue.submit("w1", {}), Status::Ok);
+    ASSERT_EQ(queue.submit("r2", {}, true), Status::Ok);
+    EXPECT_EQ(queue.submit("extra", {}), Status::Busy);
+    ProposalQueue::Item first;
+    std::vector<ProposalQueue::Item> extra;
+    ASSERT_TRUE(queue.take(first));
+    EXPECT_EQ(first.command, "w1");
+    ASSERT_TRUE(queue.takeReads(first, extra));
+    EXPECT_EQ(first.command, "r1");
+    ASSERT_EQ(extra.size(), 1U);
+    EXPECT_EQ(extra.front().command, "r2");
+    EXPECT_EQ(queue.submit("extra", {}), Status::Busy);
+    queue.finish(extra.front().id, {});
+    EXPECT_EQ(queue.submit("extra", {}), Status::Ok);
+}
+
 TEST(ProposalQueue, DrainCountsEveryLengthPrefixAndNeverSkipsOversize) {
     constexpr std::size_t limit = 256 * 1024;
     ProposalQueue queue({8, 4 * limit}, 5s);
