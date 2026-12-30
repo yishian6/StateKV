@@ -110,6 +110,12 @@ ctest --test-dir build/apply -R '^statekv_apply_' --no-tests=error --output-on-f
 
 用 `build/apply/statekv-server` 启动节点，并在原启动参数后加 `--apply-batch 8`。可选上限为 4、8、16 条。高并发下可对照 `--group-commit --apply-batch 8` 和 `--group-commit --apply-batch 16`。省略该参数或设为 `1` 即恢复逐条应用。批次不跨越配置项，自动快照在批末检查。建议先在目标环境[对比吞吐和尾延迟](tests/bench/compare.md#三节点批量应用对照)。
 
+### 可选的 Follower 批量持久化
+
+使用上面的隔离构建。已有旧版扩展的用户需要重新执行 `bash patches/build_apply.sh` 并重新构建服务端。启动节点时可加 `--follower-batch`，默认关闭。该开关仅在接收复制时生效，独立于 Leader 组提交与状态机批量应用。为便于换主，可在三个节点使用相同配置。
+
+[复制扩展](patches/nuraft-3.0.0-follower.patch)只合并同一 AppendEntries 请求内连续新增的 2–32 条业务日志，载荷合计最多 256 KiB。单条、重叠、冲突覆盖、配置变更和超限请求沿用原路径。同一段内共享一次数据同步，跨段逐段同步，整批持久化后才能确认。写入失败会停止节点，需排查存储故障并按正常流程恢复。磁盘格式不变，移除参数重启可恢复原路径。
+
 ## 测试
 
 以下命令使用独立临时目录启动测试集群，无需手动启动服务。

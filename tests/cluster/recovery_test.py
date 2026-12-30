@@ -24,7 +24,9 @@ def start(i, wait=True, init=False):
     with (root / f"{i}.log").open("ab") as log:
         nodes[i] = subprocess.Popen(
             [server, "--config", config, "--node", str(i)] + (["--init"] if init else [])
-            + (["--apply-batch", apply_batch] if apply_batch else []), stdout=log, stderr=log,
+            + (["--apply-batch", apply_batch] if apply_batch else [])
+            + (["--follower-batch"] if scenario.startswith("group_follower") else []),
+            stdout=log, stderr=log,
             env=dict(os.environ, SKV_FAULT="batch" if batch_fault_mode else scenario,
                      SKV_BATCH_FAULT=scenario if batch_fault_mode or scenario == "single_slow" else "",
                      SKV_TRIGGER=str(root / str(i))))
@@ -63,7 +65,7 @@ def ok(i, *args):
 
 
 def put(key):
-    if key.startswith("probe-") and scenario in ("group_small", "group_error", "group_crash"):
+    if key.startswith("probe-") and scenario in ("group_small", "group_error", "group_crash", "group_follower_quorum"):
         return ["--client-id", key, "--request-id", "1", "put", key, key + "-payload"]
     return ["--client-id", key, "--request-id", "1", "put", key, key + "x" * 1100]
 
@@ -547,7 +549,7 @@ def slow_sync(primary, base):
 def batch_fault(primary, base):
     from concurrent.futures import ThreadPoolExecutor
     followers = [i for i in nodes if i != primary]
-    quorum = scenario == "batch_quorum"
+    quorum = scenario in ("batch_quorum", "group_follower_quorum")
     shared = scenario in ("group_small", "group_cross")
     success = quorum or shared
     victims = followers if quorum else [primary]
@@ -558,7 +560,7 @@ def batch_fault(primary, base):
     with ThreadPoolExecutor(max_workers=3) as pool:
         writes = [pool.submit(call, primary, *put(key)) for key in keys]
         if success:
-            # 旧路径阻塞两个跟随者。共享路径阻塞 Leader 的首段或第二段。
+            # 多数派测试阻塞两个跟随者，组提交测试阻塞 Leader。
 
             try:
                 deadline = time.monotonic() + 3
@@ -566,7 +568,7 @@ def batch_fault(primary, base):
                     assert time.monotonic() < deadline, "missed sync gate"
                     time.sleep(0.002)
                 for i in victims:
-                    count = 3 if scenario == "group_small" else 2
+                    count = 3 if scenario in ("group_small", "group_follower_quorum") else 2
                     assert sum(contains(i, key) for key in keys) == count, "wrong sync boundary"
                 time.sleep(0.04)
                 assert not any(w.done() for w in writes), "premature reply"
@@ -686,7 +688,7 @@ def batch_probe(primary, base):
     if apply_batch:
         assert re.search(r"apply_probe first=\d+ count=3", log), log
     assert "batch_probe bound=3 valid=1" in log
-    if scenario in ("group_mixed", "group_drain", "group_config"):
+    if scenario in ("group_mixed", "group_drain", "group_config", "group_follower"):
         assert "group_probe records=3 " in log
     if scenario == "group_config":
         assert "config_probe blocked=1 committed_after_batch=1" in log
@@ -698,6 +700,18 @@ def batch_probe(primary, base):
     assert revision(read.stdout) == base
     for node in nodes:
         await_record(node, "new-key")
+    if scenario == "group_follower":
+        # WAL 的写入可在同步完成前被读取，等待两个副本各自输出同步成功标记。
+        for node in nodes:
+            if node == primary:
+                continue
+            deadline = time.monotonic() + 5
+            while True:
+                replica = (root / f"{node}.log").read_text()
+                if re.search(r"follower_batch first=\d+ count=3", replica):
+                    break
+                assert nodes[node].poll() is None and time.monotonic() < deadline, replica
+                time.sleep(0.01)
     kill(primary)
     replacement = leader()
     verify(replacement, "new-key", written)
@@ -719,7 +733,7 @@ def run():
     for i in nodes:
         await_record(i, "base")
     if scenario in ("batch", "batch_apply_crash", "batch_apply_error", "batch_apply_snapshot",
-                    "group_mixed", "group_drain", "group_config"):
+                    "group_mixed", "group_drain", "group_config", "group_follower"):
         return batch_probe(primary, base)
     if scenario in ("single_slow", "batch_slow", "group_slow"):
         return slow_sync(primary, base)

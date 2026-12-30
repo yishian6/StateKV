@@ -35,6 +35,8 @@ struct RaftNodeOptions {
     std::chrono::milliseconds request_timeout{1500};
     // 主节点合并当前排队命令，启用 NuRaft 单锁模式。
     bool group_commit = false;
+    /// 仅在隔离扩展构建中允许跟随者合并纯新增业务日志的同步。
+    bool follower_batch = false;
     /// 压测对照用，逐条追加也使用 NuRaft 单锁。
     bool single_mutex = false;
     /// 仅合并已提交的连续业务日志，1 保持逐条应用。

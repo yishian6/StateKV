@@ -94,7 +94,8 @@ int __wrap_fdatasync(int fd) {
     const bool armed = batch && *batch;
     const bool tail = armed && std::strcmp(batch, "batch_tail") == 0;
     const bool single = armed && std::strcmp(batch, "single_slow") == 0;
-    const bool first = armed && (single || std::strcmp(batch, "group_small") == 0 ||
+    const bool first = armed && (single || std::strcmp(batch, "group_follower_quorum") == 0 ||
+                                  std::strcmp(batch, "group_small") == 0 ||
                                  std::strcmp(batch, "group_error") == 0 ||
                                  std::strcmp(batch, "group_crash") == 0);
     const char* phase = first ? ".arm" : (tail ? ".arm.third" : ".arm.first");
@@ -108,6 +109,7 @@ int __wrap_fdatasync(int fd) {
     }
     if (inject && (single || std::strcmp(batch, "batch_slow") == 0 ||
                    std::strcmp(batch, "batch_quorum") == 0 ||
+                   std::strcmp(batch, "group_follower_quorum") == 0 ||
                    std::strcmp(batch, "group_small") == 0 ||
                    std::strcmp(batch, "group_slow") == 0 ||
                    std::strcmp(batch, "group_cross") == 0)) {

@@ -703,6 +703,9 @@ struct RaftNode::Impl {
     }
 
     Status validate() const {
+#ifndef STATEKV_BATCH_APPLY
+        if (options.follower_batch) return Status::InvalidRequest;
+#endif
         if (!RaftNodeOptions::supportsApplyBatch(options.apply_batch)) return Status::InvalidRequest;
         if (options.data_dir.empty() || options.cluster_id.empty() ||
             options.members.size() != 3 || options.request_timeout.count() <= 0 ||
@@ -803,7 +806,8 @@ struct RaftNode::Impl {
             return install->prepare(index);
         };
         log_store = nuraft::cs_new<DiskLogStore>(std::move(opened).value(), fail_stop, prepare,
-            [install](const SegmentedWal& wal, Index through) { return install->compact(wal, through); });
+            [install](const SegmentedWal& wal, Index through) { return install->compact(wal, through); },
+            options.follower_batch);
         if (!options.fresh &&
             log_store->last_entry()->get_term() > state_manager->read_state()->get_term())
             return Status::Corruption;
