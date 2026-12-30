@@ -12,10 +12,17 @@
 #include <vector>
 
 #include <libnuraft/nuraft.hxx>
+#ifdef STATEKV_BATCH_APPLY
+#include <libnuraft/follower_batch.hxx>
+#endif
 
 namespace statekv {
 
-class DiskLogStore final : public nuraft::log_store {
+class DiskLogStore final : public nuraft::log_store
+#ifdef STATEKV_BATCH_APPLY
+    , public nuraft::follower_batch
+#endif
+{
 public:
     // 安装模式下 compact 只接受已校验的快照。持日志锁调用，不得重入日志存储。
     // 返回任期前必须同步持久化安装意图。返回 StaleRequest 表示尚未写意图且拒绝安装。
@@ -23,7 +30,13 @@ public:
     // 常规回收与远端安装分别授权。准备回收时持日志锁，不允许回调重入。
     using PrepareCompaction = std::function<Status(const SegmentedWal&, Index)>;
     explicit DiskLogStore(std::unique_ptr<SegmentedWal> wal, std::function<void()> on_failure = {},
-                          PrepareInstall prepare_install = {}, PrepareCompaction prepare_compaction = {});
+                          PrepareInstall prepare_install = {}, PrepareCompaction prepare_compaction = {},
+                          bool follower_batch = false);
+#ifdef STATEKV_BATCH_APPLY
+    /// 仅对整批新增的业务日志共享同步。false 表示未写入，可逐条处理。
+    bool append_follower_batch(nuraft::ulong first,
+        const std::vector<nuraft::ptr<nuraft::log_entry>>& entries) override;
+#endif
 
     nuraft::ulong next_slot() const override;
     nuraft::ulong start_index() const override;
@@ -49,6 +62,7 @@ private:
     PrepareCompaction prepare_compaction_;
     WalEntry encode(const nuraft::ptr<nuraft::log_entry>& entry) const;
     nuraft::ptr<nuraft::log_entry> read(Index index) const;
+    const bool follower_batch_;
     mutable std::mutex mutex_;
     std::unique_ptr<SegmentedWal> wal_;
 };

@@ -37,9 +37,11 @@ void DiskLogStore::require(bool valid) const {
     }
 }
 DiskLogStore::DiskLogStore(std::unique_ptr<SegmentedWal> wal, std::function<void()> on_failure,
-                           PrepareInstall prepare_install, PrepareCompaction prepare_compaction)
+                           PrepareInstall prepare_install, PrepareCompaction prepare_compaction,
+                           bool follower_batch)
     : on_failure_(std::move(on_failure)), prepare_install_(std::move(prepare_install)),
-      prepare_compaction_(std::move(prepare_compaction)), wal_(std::move(wal)) {
+      prepare_compaction_(std::move(prepare_compaction)),
+      follower_batch_(follower_batch), wal_(std::move(wal)) {
     require(wal_ != nullptr);
 }
 
@@ -95,6 +97,34 @@ nuraft::ulong DiskLogStore::append(nuraft::ptr<nuraft::log_entry>& entry) {
     trace::mark('D', index);
     return index;
 }
+
+#ifdef STATEKV_BATCH_APPLY
+bool DiskLogStore::append_follower_batch(nuraft::ulong first,
+        const std::vector<nuraft::ptr<nuraft::log_entry>>& entries) {
+    if (!follower_batch_ || entries.size() < 2 || entries.size() > SegmentedWal::kGroupEntries ||
+        entries.size() > kLast - first) return false;
+    std::size_t remaining = SegmentedWal::kGroupBytes;
+    for (const auto& entry : entries) {
+        if (!entry || !entry->get_term() || entry->get_val_type() != nuraft::app_log ||
+            entry->is_buf_null() || entry->get_buf().size() > remaining) return false;
+        remaining -= entry->get_buf().size();
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (first != next_slot()) return false;
+    std::vector<WalEntry> batch;
+    batch.reserve(entries.size());
+    for (const auto& entry : entries) batch.push_back(encode(entry));
+
+    // 进入 WAL 后可能已有部分段落盘，失败必须停服，不能回退重写。
+    const auto written = wal_->appendBatch(batch);
+    require(written.status() == Status::Ok && written.value() == first);
+#ifdef STATEKV_TEST_SMALL_SEGMENTS
+    std::fprintf(stderr, "follower_batch first=%llu count=%zu\n",
+                 static_cast<unsigned long long>(first), batch.size());
+#endif
+    return true;
+}
+#endif
 
 void DiskLogStore::write_at(nuraft::ulong index, nuraft::ptr<nuraft::log_entry>& entry) {
     std::lock_guard<std::mutex> lock(mutex_);

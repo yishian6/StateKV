@@ -1,0 +1,46 @@
+--- a/src/handle_append_entries.cxx
++++ b/src/handle_append_entries.cxx
+@@ -18,6 +18,8 @@
+ limitations under the License.
+ **************************************************************************/
+
++// StateKV modification: optional synchronous follower group append.
++#include "follower_batch.hxx"
+ #include "pp_util.hxx"
+ #include "raft_params.hxx"
+ #include "raft_server.hxx"
+@@ -891,12 +893,20 @@
+                  log_store_->next_slot() - 1);
+         }
+
++        // Only a fresh, non-overlapping request may bypass per-entry storage.
++        // The store declines configuration entries and oversized requests.
++        auto* batch = dynamic_cast<follower_batch*>(log_store_.get());
++        const bool durable_batch = batch && !cnt && !rollback_in_progress &&
++            req.log_entries().size() > 1 && !stopping_ &&
++            batch->append_follower_batch(log_idx, req.log_entries());
++
+         // Append new log entries
+         while (cnt < req.log_entries().size()) {
+             ptr<log_entry> entry = req.log_entries().at( cnt++ );
+             p_tr("append at %" PRIu64 ", term %" PRIu64 ", timestamp %" PRIu64 "\n",
+                  log_store_->next_slot(), entry->get_term(), entry->get_timestamp());
+-            ulong idx_for_entry = store_log_entry(entry);
++            ulong idx_for_entry = durable_batch ? log_idx + cnt - 1
++                                                : store_log_entry(entry);
+             if (entry->get_val_type() == log_val_type::conf) {
+                 p_in( "receive a config change from leader at %" PRIu64,
+                       idx_for_entry );
+@@ -913,8 +923,10 @@
+         }
+
+         // End of batch.
+-        log_store_->end_of_append_batch( req.get_last_log_idx() + 1,
+-                                         req.log_entries().size() );
++        if (!durable_batch) {
++            log_store_->end_of_append_batch( req.get_last_log_idx() + 1,
++                                             req.log_entries().size() );
++        }
+
+         ptr<raft_params> params = ctx_->get_params();
+         if (params->parallel_log_appending_) {
