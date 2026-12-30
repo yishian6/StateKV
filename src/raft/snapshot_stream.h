@@ -12,6 +12,11 @@ namespace statekv {
 // 接收端只拥有新建的临时目录，任何时候销毁都不会影响正式清单。
 class SnapshotStream {
 public:
+    /// 启动时只扫描一次文件。成功才交付与返回边界来自同一清单的发送器。
+    static StatusOr<SnapshotBoundary> restore(const SnapshotStore& store,
+                                              std::unique_ptr<SnapshotStream>& sender);
+    /// WAL 恢复或发布结束后核对正式清单。清单丢失或被替换时禁止使用此发送器。
+    Status confirmCurrent(const SnapshotStore& store) const;
     static StatusOr<std::unique_ptr<SnapshotStream>> sender(const SnapshotStore& store);
     /// 在状态机所有者线程发布自动快照，仅在清单持久化成功后构建该代发送器。
     static StatusOr<std::unique_ptr<SnapshotStream>> publishSender(

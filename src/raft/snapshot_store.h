@@ -33,7 +33,7 @@ public:
     // 仅由发布者对已经结束所有发送会话的旧代调用。
     Status retire(const std::string& generation) const;
     // 仅允许在完成恢复校验且网络尚未启动时调用，此时没有发送会话。
-    Status collectOnStartup() const;
+    Status collectOnStartup(const std::string& verified_generation) const;
     class Capture {
         friend class SnapshotStore;
         SnapshotBoundary boundary_;

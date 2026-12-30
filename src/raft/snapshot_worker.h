@@ -28,6 +28,7 @@ public:
         return busy_;
     }
 
+    // 由节点所有者串行调用。调用时不能持有完成回调需要的 Raft 锁或接入锁。
     void stop() {
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -44,6 +45,8 @@ private:
             ready_.wait(lock, [this] { return closing_ || task_; });
             if (!task_) return;
             auto task = std::exchange(task_, {});
+            // 取出任务后仍保持 busy，直到回调、WAL 切换和旧代清理全部结束。
+            // 执行期间释放互斥量，避免持有 Raft 锁的接收线程在 busy() 处反向等待。
             lock.unlock();
             task();
             lock.lock();

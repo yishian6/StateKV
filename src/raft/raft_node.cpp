@@ -397,6 +397,7 @@ public:
         }
         if (req.is_done()) {
             if (worker) {
+                // SaveSnapshot 持有 Raft 主锁。后台完成回调也需要这把锁，只能拒绝并让对端重试。
                 std::unique_lock<std::mutex> guard(admission, std::try_to_lock);
                 if (!guard || worker->busy()) {
                     receiver_.reset();
@@ -845,7 +846,8 @@ struct RaftNode::Impl {
         if (options.follower_batch || options.read_index)
             return Status::InvalidRequest;
 #endif
-        if (options.snapshot_distance <= 5000 || !RaftNodeOptions::supportsApplyBatch(options.apply_batch))
+        if (options.snapshot_distance <= RaftNodeOptions::kReservedLogItems ||
+            !RaftNodeOptions::supportsApplyBatch(options.apply_batch))
             return Status::InvalidRequest;
         if (options.data_dir.empty() || options.cluster_id.empty() ||
             options.members.size() != 3 || options.request_timeout.count() <= 0 ||
@@ -880,7 +882,10 @@ struct RaftNode::Impl {
             [fail_stop](int) { fail_stop(); });
         if (!state_manager->open(options)) return Status::Corruption;
         SnapshotStore snapshots(options.data_dir, options.cluster_id, options.node_id, machine);
-        const auto latest = snapshots.loadLatest();
+        // 恢复期间节点目录由本进程独占。先固定快照代，待 WAL 和配置验证通过再交给网络线程。
+        std::unique_ptr<SnapshotStream> startup_sender;
+        const auto latest = checkpoint_only ? snapshots.loadLatest()
+                                            : SnapshotStream::restore(snapshots, startup_sender);
         if (latest.status() != Status::Ok && latest.status() != Status::NotFound) {
             std::cerr << "snapshot validation failed at " << options.data_dir
                       << "/snapshots, status=" << static_cast<int>(latest.status()) << '\n';
@@ -982,12 +987,12 @@ struct RaftNode::Impl {
             std::memcpy(original->data_begin(), saved.config.data(), saved.config.size());
             auto snap_config = nuraft::cluster_config::deserialize(*original);
             if (snap_config->get_log_idx() != saved.config_index) return Status::Corruption;
-            auto sender = SnapshotStream::sender(snapshots);
-            if (sender.status() != Status::Ok) return sender.status();
-            if (snapshots.collectOnStartup() != Status::Ok)
+            const auto confirmed = startup_sender->confirmCurrent(snapshots);
+            if (confirmed != Status::Ok) return confirmed;
+            if (snapshots.collectOnStartup(startup_sender->generation()) != Status::Ok)
                 std::cerr << "deferred cleanup of retired snapshot generations" << std::endl;
             state_machine->setSnapshot(nuraft::cs_new<nuraft::snapshot>(
-                saved.index, saved.term, snap_config), std::move(sender).value());
+                saved.index, saved.term, snap_config), std::move(startup_sender));
         }
         launcher = std::make_unique<nuraft::raft_launcher>();
 
@@ -997,7 +1002,7 @@ struct RaftNode::Impl {
         params.return_method_ = nuraft::raft_params::async_handler;
         params.parallel_log_appending_ = false;
         params.snapshot_distance_ = options.snapshot_distance;
-        params.reserved_log_items_ = 5000;
+        params.reserved_log_items_ = RaftNodeOptions::kReservedLogItems;
         bool batch = options.group_commit;
         bool shared = batch;
 #ifdef STATEKV_TEST_SMALL_SEGMENTS

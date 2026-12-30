@@ -37,7 +37,9 @@ struct RaftNodeOptions {
     bool group_commit = false;
     /// 后台校验和发布自动快照。默认仍在应用线程完成。
     bool async_snapshot = false;
-    /// 相邻快照最少相隔的日志数，必须大于保留窗口 5000。
+    /// 快照覆盖的日志中保留最后一段，落后较少的副本仍可直接追赶。
+    static constexpr std::int32_t kReservedLogItems = 5000;
+    /// 触发间隔必须大于保留窗口，使首次快照就能推进回收边界。
     std::int32_t snapshot_distance = 10000;
     /// 仅在隔离扩展构建中允许跟随者合并纯新增业务日志的同步。
     bool follower_batch = false;

@@ -184,16 +184,15 @@ Status SnapshotStore::retire(const std::string& generation) const try {
     return Status::Unavailable;
 }
 
-Status SnapshotStore::collectOnStartup() const try {
+Status SnapshotStore::collectOnStartup(const std::string& verified_generation) const try {
     const auto dir = fs::absolute(root_) / "snapshots";
-    Manifest current;
-    const auto status = readManifest(dir / "MANIFEST", current);
-    if (status != Status::Ok) return status;
+    // 保留已核验的发送代。retire 删除每个候选前还会检查磁盘上的当前代。
+    if (!generationName(verified_generation)) return Status::InvalidRequest;
     // 即使上次在 rename 后退出，也须先将当前目录项持久化再清理旧代。
     if (!syncDir(dir)) return Status::Unavailable;
     for (const auto& entry : fs::directory_iterator(dir)) {
         const auto name = entry.path().filename().string();
-        if (name == current.generation() || !generationName(name) ||
+        if (name == verified_generation || !generationName(name) ||
             !fs::is_directory(entry.symlink_status())) continue;
         Manifest marker;
         if (readManifest(entry.path() / "MANIFEST", marker) != Status::Ok ||
@@ -382,13 +381,27 @@ Status SnapshotStream::layout() {
 
 StatusOr<std::unique_ptr<SnapshotStream>> SnapshotStream::sender(const SnapshotStore& store) {
     using Open = StatusOr<std::unique_ptr<SnapshotStream>>;
-    auto stream = std::make_unique<SnapshotStream>(KVStateMachine::Options{}, 0);
-    auto& m = stream->manifest_;
-    const auto verified = store.loadVerified(m);
-    if (verified.status() != Status::Ok) return Open(verified.status());
-    const auto status = stream->initSender(store);
-    if (status != Status::Ok) return Open(status);
+    std::unique_ptr<SnapshotStream> stream;
+    const auto boundary = restore(store, stream);
+    if (boundary.status() != Status::Ok) return Open(boundary.status());
     return Open(std::move(stream));
+}
+
+Result SnapshotStream::restore(const SnapshotStore& store, std::unique_ptr<SnapshotStream>& sender) {
+    auto stream = std::make_unique<SnapshotStream>(KVStateMachine::Options{}, 0);
+    auto verified = store.loadVerified(stream->manifest_);
+    if (verified.status() != Status::Ok) return verified;
+    const auto status = stream->initSender(store);
+    if (status != Status::Ok) return Result(status);
+    sender = std::move(stream);
+    return verified;
+}
+
+Status SnapshotStream::confirmCurrent(const SnapshotStore& store) const {
+    Manifest persisted;
+    const auto read = readManifest(fs::path(store.root_) / "snapshots" / "MANIFEST", persisted);
+    if (read != Status::Ok) return read == Status::NotFound ? Status::Corruption : read;
+    return persisted.SerializeAsString() == header_ ? Status::Ok : Status::Corruption;
 }
 
 StatusOr<std::unique_ptr<SnapshotStream>> SnapshotStream::publishSender(
@@ -411,12 +424,10 @@ StatusOr<std::unique_ptr<SnapshotStream>> SnapshotStream::finishSender(
 
     // 本次发布已校验检查点并逐文件生成 CRC。只回读正式清单，重启仍走 loadVerified。
     const auto start = std::chrono::steady_clock::now();
-    Manifest persisted;
-    const auto read = readManifest(fs::path(store.root_) / "snapshots" / "MANIFEST", persisted);
-    if (read != Status::Ok) return Open(read == Status::NotFound ? Status::Corruption : read);
     const auto initialized = stream->initSender(store);
     if (initialized != Status::Ok) return Open(initialized);
-    if (persisted.SerializeAsString() != stream->header_) return Open(Status::Corruption);
+    const auto confirmed = stream->confirmCurrent(store);
+    if (confirmed != Status::Ok) return Open(confirmed);
     timings.sender_us = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - start).count();
     return Open(std::move(stream));

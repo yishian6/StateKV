@@ -77,6 +77,36 @@ TEST(SnapshotStoreTest, BackgroundPublicationRetainsCapturedProgressAndClientCou
     EXPECT_EQ(machine.appliedIndex(), 3U);
 }
 
+TEST(SnapshotStoreTest, StartupRefusesReplacedOrMissingManifestAfterWalScan) {
+    test::TempDir root;
+    KVStateMachine::Options opts;
+    opts.db_path = root.path() + "/live";
+    opts.cluster_id = "local";
+    opts.node_id = 2;
+    auto opened = KVStateMachine::open(opts);
+    ASSERT_EQ(opened.status(), Status::Ok);
+    auto& machine = *opened.value();
+    SnapshotStore store(root.path(), opts.cluster_id, opts.node_id, machine);
+    std::unique_ptr<SnapshotStream> sender;
+    EXPECT_EQ(SnapshotStream::restore(store, sender).status(), Status::NotFound);
+    EXPECT_FALSE(sender);
+    ASSERT_EQ(machine.advanceAppliedIndex(1, 1, "cfg"), Status::Ok);
+    ASSERT_EQ(store.publish({1, 1, 1, "cfg", machine.appliedPrefix()}), Status::Ok);
+    const auto boundary = SnapshotStream::restore(store, sender);
+    ASSERT_EQ(boundary.status(), Status::Ok);
+    ASSERT_TRUE(sender);
+    EXPECT_EQ(boundary.value().index, 1U);
+    EXPECT_EQ(boundary.value().prefix, machine.appliedPrefix());
+    EXPECT_EQ(sender->confirmCurrent(store), Status::Ok);
+
+    // 模拟 WAL 扫描期间替换成另一份合法清单，单独检查 CRC 无法发现这种变化。
+    ASSERT_EQ(machine.advanceAppliedIndex(2, 2, "next"), Status::Ok);
+    ASSERT_EQ(store.publish({2, 2, 2, "next", machine.appliedPrefix()}), Status::Ok);
+    EXPECT_EQ(sender->confirmCurrent(store), Status::Corruption);
+    ASSERT_TRUE(fs::remove(fs::path(root.path()) / "snapshots/MANIFEST"));
+    EXPECT_EQ(sender->confirmCurrent(store), Status::Corruption);
+}
+
 TEST(SnapshotStoreTest, PublishesOnlyCompleteGenerations) {
     test::TempDir root;
     KVStateMachine::Options opts;
