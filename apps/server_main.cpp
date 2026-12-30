@@ -31,7 +31,11 @@ volatile std::sig_atomic_t stop_requested = 0;
 void handleSignal(int) { stop_requested = 1; }
 
 void printUsage(const char* program) {
-    std::cerr << "usage: " << program << " --config FILE --node ID [--group-commit] [--single-mutex] [--init | --checkpoint-only]\n";
+    std::cerr << "usage: " << program << " --config FILE --node ID [--group-commit] [--single-mutex]"
+#ifdef STATEKV_BATCH_APPLY
+              << " [--apply-batch 1|4|8|16]"
+#endif
+              << " [--init | --checkpoint-only]\n";
 }
 
 }  // namespace
@@ -39,6 +43,7 @@ void printUsage(const char* program) {
 int main(int argc, char** argv) {
     bool initialize = false;
     bool checkpoint_only = false;
+    std::size_t apply_batch = 1;
     bool group_commit = false;
     bool single_mutex = false;
     std::string config_path;
@@ -49,6 +54,17 @@ int main(int argc, char** argv) {
             initialize = true;
         } else if (argument == "--single-mutex") {
             single_mutex = true;
+#ifdef STATEKV_BATCH_APPLY
+        } else if (argument == "--apply-batch" && index + 1 < argc) {
+            const std::string_view token(argv[++index]);
+            const auto end = token.data() + token.size();
+            const auto parsed = std::from_chars(token.data(), end, apply_batch);
+            if (parsed.ec != std::errc{} || parsed.ptr != end ||
+                !statekv::RaftNodeOptions::supportsApplyBatch(apply_batch)) {
+                printUsage(argv[0]);
+                return 2;
+            }
+#endif
         } else if (argument == "--group-commit") {
             group_commit = true;
         } else if (argument == "--checkpoint-only") {
@@ -108,6 +124,7 @@ int main(int argc, char** argv) {
     }
     statekv::RaftNodeOptions raft_options;
     raft_options.fresh = fresh;
+    raft_options.apply_batch = apply_batch;
     raft_options.group_commit = group_commit;
     raft_options.single_mutex = single_mutex;
     raft_options.data_dir = root.string();

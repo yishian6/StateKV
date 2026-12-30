@@ -1,3 +1,4 @@
+#include "../common/write_trace.h"
 #include "proposal_queue.h"
 
 #include <algorithm>
@@ -24,6 +25,7 @@ Status ProposalQueue::submit(std::string command, CommandService::Completion cal
         const auto id = next_++;
         pending_.emplace(id, Pending{Clock::now() + timeout_, size, std::move(callback)});
         queue_.push_back(Item{id, std::move(command)});
+        trace::mark('Q', id, queue_.size());
         bytes_ += size;
     }
     available_.notify_one();
@@ -43,6 +45,7 @@ bool ProposalQueue::take(Item& item, std::vector<Item>* extra) {
         queue_.pop_front();
         auto it = pending_.find(item.id);
         if (it != pending_.end() && Clock::now() < it->second.deadline) {
+            trace::mark('T', item.id);
             if (extra) drainLocked(item, *extra);
             return true;
         }
@@ -129,6 +132,7 @@ void ProposalQueue::complete(Attempt id, const ApplyResult& result, bool use_app
         bytes_ -= it->second.bytes;
         pending_.erase(it);
     }
+    trace::mark('F', id);
     if (callback) {
         if (expired) {
             callback(ApplyResult{Status::Timeout, {}, 0, 0});

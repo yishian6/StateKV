@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <rocksdb/db.h>
 
@@ -558,6 +559,77 @@ TEST(StateMachineTest, RejectsLegacyMetadata) {
         ASSERT_TRUE(db->Get({}, std::string(1, 0), &stored).ok());
         EXPECT_EQ(stored, legacy);
     }
+}
+
+
+TEST(StateMachineBatch, MatchesSequentialAndRestarts) {
+    TempDir dir;
+    auto single = Open(dir.path() + "/single", 1);
+    int writes = 0;
+    auto grouped = Open(dir.path() + "/group", 1, [&] { ++writes; return Status::Ok; });
+    const auto put = MakeCommand(Command::OP_PUT, "k", "a", "c", 1);
+    const auto conflict = MakeCommand(Command::OP_CAS, "k", "b", "c", 2, 9);
+    std::vector<Command> commands{
+        put, put, MakeCommand(Command::OP_GET, "k"), conflict, conflict,
+        MakeCommand(Command::OP_CAS, "k", "b", "c", 3, 1),
+        MakeCommand(Command::OP_GET, "k"), MakeCommand(Command::OP_DELETE, "k", "", "c", 4),
+        MakeCommand(Command::OP_GET, "k"), MakeCommand(Command::OP_PUT, "k", "x", "d", 1),
+        put, MakeCommand(Command::OP_CAS, "k", "z", "c", 5, 0),
+        MakeCommand(Command::OP_GET, "k"), MakeCommand(Command::OP_PUT, "k", "y", "c", 6),
+        MakeCommand(Command::OP_GET, "k"), MakeCommand(Command::OP_CAS, "k", "x", "c", 7, 14)};
+    ASSERT_EQ(commands.size(), 16U);
+    std::vector<KVStateMachine::Committed> batch;
+    std::vector<ApplyResult> expected;
+    for (const auto& command : commands) {
+        const auto index = batch.size() + 1;
+        batch.push_back({index, index < 5 ? 1U : 2U, Encode(command)});
+        expected.push_back(std::move(single->apply(index, batch.back().bytes, batch.back().term)).value());
+    }
+    auto results = grouped->applyBatch(batch);
+    ASSERT_EQ(results.status(), Status::Ok);
+    ASSERT_EQ(writes, 1);
+    ASSERT_EQ(results.value().size(), batch.size());
+    for (size_t i = 0; i < batch.size(); ++i) {
+        EXPECT_EQ(results.value()[i].status, expected[i].status);
+        EXPECT_EQ(results.value()[i].value, expected[i].value);
+        EXPECT_EQ(results.value()[i].revision, expected[i].revision);
+    }
+    grouped.reset();
+    grouped = Open(dir.path() + "/group", 1);
+    EXPECT_EQ(grouped->appliedPrefix(), single->appliedPrefix());
+    EXPECT_EQ(grouped->appliedIndex(), 16U);
+    EXPECT_EQ(Apply(*grouped, 17, commands.back()).revision, 16U);
+    EXPECT_EQ(Apply(*grouped, 18, MakeCommand(Command::OP_GET, "k")).value, "x");
+}
+
+TEST(StateMachineBatch, RejectsEntireBatchBeforePublishing) {
+    TempDir dir;
+    auto machine = Open(dir.path() + "/db", 1, [] { return Status::Unavailable; });
+    const auto put = Encode(MakeCommand(Command::OP_PUT, "k", "a", "c", 1));
+    EXPECT_EQ(machine->applyBatch({}).status(), Status::InvalidRequest);
+    EXPECT_EQ(machine->applyBatch({{1, 1, put}, {3, 1, put}}).status(), Status::Corruption);
+    EXPECT_EQ(machine->applyBatch({{1, 1, put}, {2, 1, "bad"}}).status(), Status::Corruption);
+    EXPECT_EQ(machine->applyBatch({{1, 1, put}, {2, 1, put}}).status(), Status::Unavailable);
+    EXPECT_EQ(machine->appliedIndex(), 0U);
+    machine.reset();
+    machine = Open(dir.path() + "/db", 1);
+    EXPECT_EQ(machine->appliedIndex(), 0U);
+    EXPECT_EQ(Apply(*machine, 1, MakeCommand(Command::OP_GET, "k")).status, Status::NotFound);
+    EXPECT_EQ(Apply(*machine, 2, MakeCommand(Command::OP_PUT, "k", "x", "d", 1)).status, Status::Ok);
+}
+
+TEST(StateMachineBatch, EnforcesBoundsAndByteLimit) {
+    TempDir dir;
+    KVStateMachine::Options options;
+    options.db_path = dir.path() + "/db";
+    options.batch_byte_limit = 1;
+    auto db = std::move(KVStateMachine::open(options)).value();
+    const auto put = Encode(MakeCommand(Command::OP_PUT, "k", "v", "c", 1));
+    const std::vector<KVStateMachine::Committed> oversized(
+        KVStateMachine::kMaxApplyBatch + 1, {1, 1, put});
+    EXPECT_EQ(db->applyBatch(oversized).status(), Status::InvalidRequest);
+    EXPECT_EQ(db->applyBatch({{1, 1, put}}).status(), Status::Unavailable);
+    EXPECT_EQ(db->appliedIndex(), 0U);
 }
 
 }  // namespace

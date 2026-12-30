@@ -3,6 +3,7 @@
  * @brief 实现 NuRaft 状态管理、状态机桥接、提案队列与三节点引导。
  */
 
+#include "../common/write_trace.h"
 #include "statekv/raft/raft_node.h"
 
 #include <atomic>
@@ -26,6 +27,10 @@
 #include <vector>
 
 #include <libnuraft/nuraft.hxx>
+#ifdef STATEKV_BATCH_APPLY
+#include <libnuraft/commit_batch.hxx>
+extern "C" void statekv_count_apply(std::size_t) __attribute__((weak));
+#endif
 #include <libnuraft/snapshot_sync_req.hxx>
 #include <optional>
 
@@ -320,6 +325,13 @@ public:
                              *static_cast<const nuraft::ulong*>(param->ctx)) : 0ULL,
                          param->leaderId);
         }
+#ifdef STATEKV_WRITE_TRACE
+        // NuRaft 在应用、回调和快照检查后通知，ctx 指向局部 uint64_t。
+        if (type == Callback::StateMachineExecution && param->ctx)
+            trace::mark('C', *static_cast<const std::uint64_t*>(param->ctx));
+        if (type == Callback::GotAppendEntryRespFromPeer && param->ctx)
+            trace::mark('A', *static_cast<const nuraft::ulong*>(param->ctx));
+#endif
         struct Source { int peer; Term term; };
         static thread_local Source source{};
         if (type == Callback::ProcessReq) {
@@ -434,7 +446,11 @@ private:
     std::optional<v4::SnapshotManifest> pending_;
 };
 
-class StateMachineBridge final : public nuraft::state_machine {
+class StateMachineBridge final : public nuraft::state_machine
+#ifdef STATEKV_BATCH_APPLY
+                              , public nuraft::commit_batch
+#endif
+{
 public:
     StateMachineBridge(KVStateMachine& machine, std::atomic<bool>& fatal,
                        nuraft::ptr<DiskLogStore> store, std::shared_ptr<OnlineInstall> install)
@@ -443,23 +459,88 @@ public:
     // 在启动 NuRaft 前设置，之后只读，生命周期覆盖所有 apply。
     std::shared_ptr<ProposalQueue> batch_queue;
 
+#ifdef STATEKV_BATCH_APPLY
+    std::size_t limit = 1;
+    std::size_t batch_limit() const override { return limit; }
+
+    // NuRaft 独占应用循环。整批同步成功后，同一循环按索引消费结果。
+    // 返回 false 时扩展立即终止节点，不进入任何成功回调。
+    bool prepare_batch(nuraft::ulong first,
+                       const std::vector<nuraft::ptr<nuraft::log_entry>>& logs) override {
+        const auto fail = [this] { fatal_.store(true); return false; };
+        if (fatal_.load() || !prepared_.empty() || logs.size() < 2 || logs.size() > limit)
+            return fail();
+        std::vector<KVStateMachine::Committed> entries;
+        entries.reserve(logs.size());
+        for (const auto& log : logs) {
+            if (!log || !log->get_term() || log->get_val_type() != nuraft::app_log ||
+                log->is_buf_null()) return fail();
+            entries.push_back({first + entries.size(), log->get_term(), {}});
+            log->get_buf().pos(0);
+            if (!decodeCommand(log->get_buf(), entries.back().bytes)) return fail();
+        }
+        auto results = machine_.applyBatch(entries);
+        if (results.status() != Status::Ok || fatal_.load() ||
+            results.value().size() != entries.size()) return fail();
+#ifdef STATEKV_TEST_SMALL_SEGMENTS
+        std::fprintf(stderr, "apply_probe first=%llu count=%zu\n",
+                     static_cast<unsigned long long>(first), entries.size());
+        const char* fault = std::getenv("SKV_BATCH_FAULT");
+        if (fault && std::string_view(fault) == "batch_apply_crash" && std::getenv("SKV_TRIGGER") &&
+            std::rename((std::string(std::getenv("SKV_TRIGGER")) + ".hit").c_str(),
+                        (std::string(std::getenv("SKV_TRIGGER")) + ".crashed").c_str()) == 0)
+            std::_Exit(87);
+#endif
+        if (statekv_count_apply) statekv_count_apply(entries.size());
+        prepared_ = std::move(results).value();
+        next_result_ = first;
+        cursor_ = 0;
+        install_->progress.store(entries.back().index);
+        return true;
+    }
+#endif
+
     nuraft::ptr<nuraft::buffer> commit(const nuraft::ulong log_idx,
                                        nuraft::buffer& data) override {
         if (fatal_.load(std::memory_order_acquire)) {
             return encodeApplyResult(ApplyResult{Status::Unavailable, {}, 0, 0});
         }
+#ifdef STATEKV_BATCH_APPLY
+        if (!prepared_.empty()) {
+            if (log_idx != next_result_ || cursor_ >= prepared_.size()) std::_Exit(EXIT_FAILURE);
+            auto& result = prepared_[cursor_++];
+            if (batch_queue) batch_queue->recordApplied(store_->term_at(log_idx), log_idx, result);
+            auto reply = encodeApplyResult(result);
+            if (!reply) std::_Exit(EXIT_FAILURE);
+            ++next_result_;
+            if (cursor_ == prepared_.size()) prepared_.clear();
+            return reply;
+        }
+#endif
         std::string command;
         if (!decodeCommand(data, command)) {
             fatal_.store(true, std::memory_order_release);
             return encodeApplyResult(ApplyResult{Status::Corruption, {}, 0, 0});
         }
 
+#ifdef STATEKV_WRITE_TRACE
+        const auto read = trace::last_read;
+        trace::last_read = {};
+        trace::mark('X', log_idx, read.index == log_idx ? read.start : 0);
+        trace::mark('Y', log_idx, read.locked);
+        trace::mark('Z', log_idx, read.end);
+#endif
+        trace::mark('I', log_idx);
         const auto term = store_->term_at(log_idx);
         auto applied = machine_.apply(log_idx, command, term);
         if (applied.status() != Status::Ok) {
             fatal_.store(true, std::memory_order_release);
             return encodeApplyResult(ApplyResult{applied.status(), {}, 0, 0});
         }
+#ifdef STATEKV_BATCH_APPLY
+        if (statekv_count_apply) statekv_count_apply(1);
+#endif
+        trace::mark('E', log_idx);
         install_->progress.store(log_idx);
         if (batch_queue) batch_queue->recordApplied(term, log_idx, applied.value());
         return encodeApplyResult(std::move(applied).value());
@@ -567,9 +648,23 @@ private:
     nuraft::ptr<DiskLogStore> store_;
     std::shared_ptr<OnlineInstall> install_;
     SnapshotSource source_;
+#ifdef STATEKV_BATCH_APPLY
+    std::vector<ApplyResult> prepared_;
+    Index next_result_ = 0;
+    std::size_t cursor_ = 0;
+#endif
 };
 
 }  // namespace
+
+bool RaftNodeOptions::supportsApplyBatch(std::size_t limit) noexcept {
+#ifdef STATEKV_BATCH_APPLY
+    static_assert(KVStateMachine::kMaxApplyBatch >= 16);
+    return limit == 1 || limit == 4 || limit == 8 || limit == 16;
+#else
+    return limit == 1;
+#endif
+}
 
 struct RaftNode::Impl {
     RaftNodeOptions options;
@@ -608,6 +703,7 @@ struct RaftNode::Impl {
     }
 
     Status validate() const {
+        if (!RaftNodeOptions::supportsApplyBatch(options.apply_batch)) return Status::InvalidRequest;
         if (options.data_dir.empty() || options.cluster_id.empty() ||
             options.members.size() != 3 || options.request_timeout.count() <= 0 ||
             options.node_id == 0 || findMember(options.node_id) == nullptr ||
@@ -764,13 +860,18 @@ struct RaftNode::Impl {
         const char* scenario = std::getenv("SKV_FAULT");
         batch = scenario && std::string_view(scenario) == "batch";
         shared = sharedProbeEnabled();
-        if (scenario && std::string_view(scenario).find("snapshot") == 0) {
+        const char* batch_fault = std::getenv("SKV_BATCH_FAULT");
+        if ((scenario && std::string_view(scenario).find("snapshot") == 0) ||
+            (batch_fault && std::string_view(batch_fault) == "batch_apply_snapshot")) {
             params.snapshot_distance_ = 12;
             params.reserved_log_items_ = 4;
         }
 #endif
         // 在 launcher 启动回调前发布队列。共享批必须与配置追加在主锁下串行。
         proposals = std::make_shared<ProposalQueue>(options.service_options, options.request_timeout);
+#ifdef STATEKV_BATCH_APPLY
+        state_machine->limit = options.apply_batch;
+#endif
         if (batch) state_machine->batch_queue = proposals;
         if (shared || options.single_mutex) params.locking_method_type_ = nuraft::raft_params::single_mutex;
         install->reserved = params.reserved_log_items_;
@@ -910,7 +1011,9 @@ struct RaftNode::Impl {
         nuraft::buffer_serializer serializer(buffer);
         serializer.put_str(item.command);
 
+        trace::proposal(item.id);
         const auto result = raft->append_entries({buffer});
+        trace::proposal(0);
         if (!result) {
             proposals->finish(item.id, ApplyResult{Status::Unavailable, {}, 0, 0});
             return;

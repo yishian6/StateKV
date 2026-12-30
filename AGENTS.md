@@ -1,10 +1,10 @@
 # StateKV 协作入口
 
-先读 [人与 AI 的协作约定](.agent/rules.md)。默认可用 `-j2` 全量编译。并行度达到 4 或以上，或预计运行时间较长超过20分钟，须先征得用户同意。
+已配置本地共享目录时，先读 `.agent/rules.md`。默认可用 `-j2` 全量编译。并行度达到 4 或以上，或预计运行时间超过 20 分钟，须先征得用户同意。
 
 当前基线为 V4，Linux / C++17，NuRaft + brpc + RocksDB + 自研分段 WAL。旧原生实现仅归档在 `native-raft`，禁止恢复旧实现或混用数据目录。
 
-knowledge/ 为本地资料。新克隆可用 `sh .agent/init.sh` 创建缺失模板，须核对并补齐 StateKV 项目规则后再按其验收。
+`.agent` 和 `knowledge/` 由本地维护，不随仓库分发。新克隆在配置共享 `.agent` 后可用 `sh .agent/init.sh` 创建缺失模板，须核对并补齐 StateKV 项目规则后再按其验收。
 
 ## 强制约束
 
@@ -20,5 +20,5 @@ knowledge/ 为本地资料。新克隆可用 `sh .agent/init.sh` 创建缺失模
 ## 按任务选读
 
 - 查进度看 [交接页](knowledge/progress.md)，定位模块看 [项目地图](knowledge/README.md)。涉及实现、评审或验收时查 [项目规则](knowledge/rules.md) 对应章节。
-- 按需读取 `.agent/skills/<名称>/SKILL.md`。规划用 plan，排错用 bug，审计用 audit，评审用 review，注释用 comment，提交用 pr，压测用 bench。
+- 已配置共享技能时，按需读取 `.agent/skills/<名称>/SKILL.md`。规划用 plan，排错用 bug，审计用 audit，评审用 review，注释用 comment，提交用 pr，压测用 bench。
 - 项目规则决定验收标准，Skill 提供操作步骤。两者均不代替用户对高并行度或长时间任务的授权。

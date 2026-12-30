@@ -1,0 +1,66 @@
+--- a/src/handle_commit.cxx
++++ b/src/handle_commit.cxx
+@@ -18,6 +18,8 @@
+ limitations under the License.
+ **************************************************************************/
+
++// StateKV modification: bounded application of already committed entries.
++#include "commit_batch.hxx"
+ #include "internal_timer.hxx"
+ #include "raft_server.hxx"
+
+@@ -200,6 +202,8 @@
+     bool need_to_handle_commit_elem = ( is_leader() &&
+                                         !cur_config->is_async_replication() );
+
++    auto* batch = dynamic_cast<commit_batch*>(state_machine_.get());
++    const size_t limit = batch ? batch->batch_limit() : 1;
+     bool first_loop_exec = true;
+     bool finished_in_time = true;
+     timer_helper tt(timeout_ms * 1000);
+@@ -245,6 +249,45 @@
+         }
+
+         if (le->get_val_type() == log_val_type::app_log) {
++            const ulong target = std::min(quick_commit_index_.load(), precommit_index_.load());
++            if (limit > 1 && target > index_to_commit) {
++                // Do not wait for new entries or cross a configuration change.
++                std::vector<ptr<log_entry>> entries{le};
++                while (entries.size() < limit && entries.size() <= target - index_to_commit) {
++                    auto next = log_store_->entry_at(index_to_commit + entries.size());
++                    if (!next || !next->get_term() || next->get_val_type() != log_val_type::app_log)
++                        break;
++                    entries.push_back(next);
++                }
++                if (entries.size() > 1) {
++                    // One non-interruptible apply unit. A failed write must never
++                    // enter the success path or advance the snapshot boundary.
++                    if (!batch->prepare_batch(index_to_commit, entries)) {
++                        p_ft("state machine batch failed at %" PRIu64, index_to_commit);
++                        _sys_exit(-1);
++                        return false;
++                    }
++                    ulong idx = index_to_commit;
++                    for (auto& entry : entries) {
++                        commit_app_log(idx++, entry, need_to_handle_commit_elem);
++                    }
++                    ulong expected = index_to_commit - 1;
++                    const ulong end = index_to_commit + (entries.size() - 1);
++                    if (!sm_commit_index_.compare_exchange_strong(expected, end)) {
++                        p_ft("unexpected commit index change during batch");
++                        _sys_exit(-1);
++                        return false;
++                    }
++                    snapshot_and_compact(end);
++                    for (size_t i = 0; i < entries.size(); ++i) {
++                        cb_func::Param param(id_, leader_);
++                        uint64_t log_idx = index_to_commit + i;
++                        param.ctx = &log_idx;
++                        ctx_->cb_func_.call(cb_func::StateMachineExecution, &param);
++                    }
++                    continue;
++                }
++            }
+             commit_app_log(index_to_commit, le, need_to_handle_commit_elem);
+
+         } else if (le->get_val_type() == log_val_type::conf) {

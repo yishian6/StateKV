@@ -15,10 +15,11 @@ protobuf_generate(TARGET m0_protocol PROTOS probe.proto)
 target_include_directories(m0_protocol PUBLIC "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(m0_protocol PUBLIC protobuf::libprotobuf)
 
+get_target_property(nuraft_headers NuRaft::static_lib INTERFACE_INCLUDE_DIRECTORIES)
 add_library(m0_example STATIC "${NURAFT_EXAMPLES}/in_memory_log_store.cxx")
 target_compile_options(m0_example PRIVATE -Wno-pedantic) # Upstream __nocopy__ adds a semicolon.
 target_include_directories(m0_example SYSTEM PUBLIC "${NURAFT_EXAMPLES}" "${NURAFT_EXAMPLES}/echo"
-    "${STATEKV_DEPS}/include/libnuraft")
+    "${nuraft_headers}/libnuraft")
 target_link_libraries(m0_example PUBLIC NuRaft::static_lib Threads::Threads)
 
 add_library(m0_raft STATIC raft_probe.cpp)

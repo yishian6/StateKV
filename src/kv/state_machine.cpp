@@ -3,6 +3,7 @@
  * @brief 实现 V4 状态机：确定性 apply、写去重与同批持久化。
  */
 
+#include "../common/write_trace.h"
 #include "statekv/kv/state_machine.h"
 
 #include <array>
@@ -20,6 +21,7 @@
 #include <rocksdb/options.h>
 #include <rocksdb/utilities/checkpoint.h>
 #include <rocksdb/write_batch.h>
+#include <rocksdb/utilities/write_batch_with_index.h>
 
 #include <openssl/evp.h>
 
@@ -211,8 +213,15 @@ bool CommandDigest(const statekv::v4::Command& command, Digest& digest) {
            digest_size == digest.size();
 }
 
-Status ReadRaw(rocksdb::DB& db, const std::string& key, std::string& bytes, bool& found) {
-    const auto status = db.Get(rocksdb::ReadOptions(), key, &bytes);
+struct ReadView {
+    rocksdb::DB& db;
+    rocksdb::WriteBatchWithIndex* pending;
+};
+
+Status ReadRaw(ReadView view, const std::string& key, std::string& bytes, bool& found) {
+    const auto status = view.pending
+        ? view.pending->GetFromBatchAndDB(&view.db, rocksdb::ReadOptions(), key, &bytes)
+        : view.db.Get(rocksdb::ReadOptions(), key, &bytes);
     if (status.IsNotFound()) {
         found = false;
         return Status::Ok;
@@ -224,7 +233,7 @@ Status ReadRaw(rocksdb::DB& db, const std::string& key, std::string& bytes, bool
     return Status::Ok;
 }
 
-Status ReadValue(rocksdb::DB& db, std::string_view key, ValueEntry& entry, bool& found) {
+Status ReadValue(ReadView db, std::string_view key, ValueEntry& entry, bool& found) {
     std::string bytes;
     const auto status = ReadRaw(db, DataKey(key), bytes, found);
     if (status != Status::Ok || !found) {
@@ -233,7 +242,7 @@ Status ReadValue(rocksdb::DB& db, std::string_view key, ValueEntry& entry, bool&
     return DecodeValue(bytes, entry) ? Status::Ok : Status::Corruption;
 }
 
-Status ReadClientRecord(rocksdb::DB& db, std::string_view client_id, ClientRecord& record,
+Status ReadClientRecord(ReadView db, std::string_view client_id, ClientRecord& record,
                         bool& found) {
     std::string bytes;
     const auto status = ReadRaw(db, DedupKey(client_id), bytes, found);
@@ -243,8 +252,8 @@ Status ReadClientRecord(rocksdb::DB& db, std::string_view client_id, ClientRecor
     return DecodeClientRecord(bytes, record) ? Status::Ok : Status::Corruption;
 }
 
-Status ExecuteWrite(const statekv::v4::Command& command, Index index, rocksdb::DB& db,
-                    rocksdb::WriteBatch& batch, ApplyResult& result) {
+Status ExecuteWrite(const statekv::v4::Command& command, Index index, ReadView db,
+                    rocksdb::WriteBatchBase& batch, ApplyResult& result) {
     ValueEntry existing;
     bool found = false;
     const auto status = ReadValue(db, command.key(), existing, found);
@@ -471,11 +480,10 @@ Status KVStateMachine::activateCheckpoint(Options options, Index expected, const
     return Status::Ok;
 }
 
-StatusOr<ApplyResult> KVStateMachine::apply(Index index, const std::string& bytes, Term term) {
-    if (index == 0 || index != applied_index_ + 1) {
-        return StatusOr<ApplyResult>(Status::Corruption);
-    }
-
+namespace {
+StatusOr<ApplyResult> StageCommand(ReadView view, rocksdb::WriteBatchBase& batch,
+                                   Index index, const std::string& bytes,
+                                   std::uint64_t& clients, std::size_t max_clients) {
     statekv::v4::Command command;
     if (!command.ParseFromString(bytes) || command.format_version() != kCommandFormatVersion ||
         command.key().size() > kMaxKeyBytes || command.value().size() > kMaxValueBytes ||
@@ -503,15 +511,12 @@ StatusOr<ApplyResult> KVStateMachine::apply(Index index, const std::string& byte
             return StatusOr<ApplyResult>(Status::Corruption);
     }
 
-    rocksdb::WriteBatch batch;
-    batch.SetMaxBytes(batch_byte_limit_);
     ApplyResult result;
-    std::uint64_t next_client_count = client_count_;
 
     if (command.op() == statekv::v4::Command::OP_GET) {
         ValueEntry entry;
         bool found = false;
-        const auto status = ReadValue(*db_, command.key(), entry, found);
+        const auto status = ReadValue(view, command.key(), entry, found);
         if (status != Status::Ok) {
             return StatusOr<ApplyResult>(status);
         }
@@ -532,7 +537,7 @@ StatusOr<ApplyResult> KVStateMachine::apply(Index index, const std::string& byte
         }
         ClientRecord record;
         bool registered = false;
-        const auto status = ReadClientRecord(*db_, command.client_id(), record, registered);
+        const auto status = ReadClientRecord(view, command.client_id(), record, registered);
         if (status != Status::Ok) {
             return StatusOr<ApplyResult>(status);
         }
@@ -555,7 +560,7 @@ StatusOr<ApplyResult> KVStateMachine::apply(Index index, const std::string& byte
             }
         } else if (command.request_id() != 1) {
             result = ApplyResult{Status::InvalidRequest, {}, 0};
-        } else if (client_count_ >= max_clients_) {
+        } else if (clients >= max_clients) {
             result = ApplyResult{Status::Busy, {}, 0};
         } else {
             execute = true;
@@ -565,7 +570,7 @@ StatusOr<ApplyResult> KVStateMachine::apply(Index index, const std::string& byte
         if (execute) {
             // step.2 业务变更、去重记录和进度在同一个 WriteBatch 中同步提交。
             const auto execute_status =
-                ExecuteWrite(command, index, *db_, batch, result);
+                ExecuteWrite(command, index, view, batch, result);
             if (execute_status != Status::Ok) {
                 return StatusOr<ApplyResult>(execute_status);
             }
@@ -578,36 +583,87 @@ StatusOr<ApplyResult> KVStateMachine::apply(Index index, const std::string& byte
                 return StatusOr<ApplyResult>(Status::Unavailable);
             }
             if (register_client) {
-                next_client_count = client_count_ + 1;
+                ++clients;
             }
         }
     }
 
-    // step.3 即使命令是重复、冲突或只读，也要推进 applied_index。
-    auto next_prefix = prefix_;
-    if (!extendPrefix(next_prefix, index, term, false, bytes) ||
-        !batch.Put(MetaKey(), EncodeMeta(index, next_client_count, next_prefix, identity_)).ok()) {
-        return StatusOr<ApplyResult>(Status::Unavailable);
+    return StatusOr<ApplyResult>(std::move(result));
+}
+}  // namespace
+
+StatusOr<ApplyResult> KVStateMachine::apply(Index index, const std::string& bytes, Term term) {
+    if (index == 0 || index != applied_index_ + 1) {
+        return StatusOr<ApplyResult>(Status::Corruption);
     }
 
+    rocksdb::WriteBatch batch;
+    batch.SetMaxBytes(batch_byte_limit_);
+    auto clients = client_count_;
+    auto result = StageCommand({*db_, nullptr}, batch, index, bytes, clients, max_clients_);
+    if (result.status() != Status::Ok) return result;
+    auto prefix = prefix_;
+    if (!extendPrefix(prefix, index, term, false, bytes)) {
+        return StatusOr<ApplyResult>(Status::Unavailable);
+    }
+    const auto status = persist(batch, index, prefix, clients);
+    if (status != Status::Ok) return StatusOr<ApplyResult>(status);
+    return result;
+}
+
+StatusOr<std::vector<ApplyResult>> KVStateMachine::applyBatch(
+    const std::vector<Committed>& entries) {
+    using Results = StatusOr<std::vector<ApplyResult>>;
+    if (entries.empty() || entries.size() > kMaxApplyBatch) return Results(Status::InvalidRequest);
+    rocksdb::WriteBatchWithIndex batch(rocksdb::BytewiseComparator(), 0, true);
+    batch.SetMaxBytes(batch_byte_limit_);
+    auto clients = client_count_;
+    auto prefix = prefix_;
+    auto last = applied_index_;
+    std::vector<ApplyResult> results;
+    results.reserve(entries.size());
+    for (const auto& entry : entries) {
+        if (!entry.index || entry.index != last + 1) return Results(Status::Corruption);
+        auto result = StageCommand({*db_, &batch}, batch, entry.index, entry.bytes,
+                                   clients, max_clients_);
+        if (result.status() != Status::Ok) return Results(result.status());
+        if (!extendPrefix(prefix, entry.index, entry.term, false, entry.bytes)) {
+            return Results(Status::Unavailable);
+        }
+        results.push_back(std::move(result).value());
+        last = entry.index;
+    }
+    const auto status = persist(*batch.GetWriteBatch(), last, prefix, clients);
+    if (status != Status::Ok) return Results(status);
+    return Results(std::move(results));
+}
+
+Status KVStateMachine::persist(rocksdb::WriteBatch& batch, Index index, const Prefix& prefix,
+                               std::uint64_t clients) {
+    // 即使最后一条是重复、冲突或只读，也要持久化完整前缀和最终进度。
+    if (!batch.Put(MetaKey(), EncodeMeta(index, clients, prefix, identity_)).ok()) {
+        return Status::Unavailable;
+    }
     if (before_batch_write_) {
         const auto injected = before_batch_write_();
         if (injected != Status::Ok) {
-            return StatusOr<ApplyResult>(injected);
+            return injected;
         }
     }
 
     rocksdb::WriteOptions write_options;
     write_options.sync = true;
+    trace::mark('K', index);
     const auto write_status = db_->Write(write_options, &batch);
+    trace::mark('V', index);
     if (!write_status.ok()) {
-        return StatusOr<ApplyResult>(Status::Unavailable);
+        return Status::Unavailable;
     }
 
-    prefix_ = next_prefix;
+    prefix_ = prefix;
     applied_index_ = index;
-    client_count_ = next_client_count;
-    return StatusOr<ApplyResult>(std::move(result));
+    client_count_ = clients;
+    return Status::Ok;
 }
 
 Status KVStateMachine::advanceAppliedIndex(Index index, Term term, std::string_view config) {

@@ -1,0 +1,16 @@
+#!/bin/bash
+# Build an isolated NuRaft extension without modifying the normal installation.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+echo '5c73ed83e6b43fc02ba66add1dabd2c23a2369a7340b6839208d6436bd2807db  third_party/NuRaft-3.0.0/src/handle_commit.cxx' | sha256sum -c -
+mkdir -p build
+work=$(mktemp -d "$PWD/build/nuraft-apply.XXXXXXXX")
+src="$work/source"
+cp -r third_party/NuRaft-3.0.0 "$src"
+patch --fuzz=0 -d "$src" -p1 < patches/nuraft-3.0.0-apply.patch
+cp patches/commit_batch.hxx "$src/include/libnuraft/"
+cmake -G Ninja -S "$src" -B "$work/obj" -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CXX_STANDARD=17 -DCMAKE_INSTALL_PREFIX="$PWD/third_party/install/nuraft-apply" \
+    -DBUILD_TESTING=OFF -DBUILD_EXAMPLES=OFF -DBOOST_INCLUDE_PATH=/usr/include \
+    -DBOOST_LIBRARY_PATH="/usr/lib/$(gcc -dumpmachine)"
+cmake --build "$work/obj" --target install -j2

@@ -95,6 +95,21 @@ cfg=config/cluster.textproto
 
 默认逐条同步追加。在各节点启动参数中加入 `--group-commit`，Leader 会合并已排队的请求，每批最多 32 条、256 KiB。同段共享一次同步，跨段逐段同步。该模式使用 NuRaft 单锁，慢刷盘可能影响心跳和选主。是否有吞吐收益取决于队列积压和磁盘延迟，建议先在目标环境压测。
 
+### 可选的状态机批量应用
+
+如果并发写入时已提交的日志在等待应用，可以让状态机一次同步写入多条命令。这个选项作用于日志提交之后，独立于 Leader 的 `--group-commit`。批内命令按日志顺序执行，整批持久化成功后才逐条返回结果。没有积压时立即处理单条命令。
+
+此功能需要单独构建。将 NuRaft 3.0.0 源码放在 `third_party/NuRaft-3.0.0`，准备好 Boost.Asio、Boost.System、Ninja 和 `patch`。以下命令使用默认依赖目录，在源码副本上应用[扩展补丁](patches/nuraft-3.0.0-apply.patch)，保留原版安装。
+
+```bash
+bash patches/build_apply.sh
+cmake --preset release -B build/apply -DSTATEKV_BATCH_APPLY=ON
+cmake --build build/apply -j2
+ctest --test-dir build/apply -R '^statekv_apply_' --no-tests=error --output-on-failure
+```
+
+用 `build/apply/statekv-server` 启动节点，并在原启动参数后加 `--apply-batch 8`。可选上限为 4、8、16 条。高并发下可对照 `--group-commit --apply-batch 8` 和 `--group-commit --apply-batch 16`。省略该参数或设为 `1` 即恢复逐条应用。批次不跨越配置项，自动快照在批末检查。建议先在目标环境[对比吞吐和尾延迟](tests/bench/compare.md#三节点批量应用对照)。
+
 ## 测试
 
 以下命令使用独立临时目录启动测试集群，无需手动启动服务。

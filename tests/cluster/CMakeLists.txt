@@ -71,3 +71,20 @@ if(CMAKE_CXX_FLAGS MATCHES "-fsanitize=address")
     target_sources(statekv-recovery-node PRIVATE brpc_pool_lsan.cpp)
     target_link_options(statekv-recovery-node PRIVATE -Wl,--wrap=bthread_keytable_pool_init)
 endif()
+
+if(STATEKV_BATCH_APPLY)
+    set(apply_scenarios batch group_config batch_apply_snapshot snapshot_restart_history)
+    if(CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo)$")
+        list(APPEND apply_scenarios batch_apply_crash batch_apply_error)
+    endif()
+    foreach(limit 8 16)
+        foreach(scenario IN LISTS apply_scenarios)
+            set(test_name statekv_apply_${limit}_${scenario})
+            add_test(NAME ${test_name}
+                COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/recovery_test.py
+                    $<TARGET_FILE:statekv-recovery-node> $<TARGET_FILE:statekv-cli>
+                    ${scenario} $<TARGET_FILE:statekv-compare-replicas> --apply-batch ${limit})
+            set_tests_properties(${test_name} PROPERTIES TIMEOUT 150)
+        endforeach()
+    endforeach()
+endif()

@@ -3,6 +3,7 @@
  * @brief 实现 同步分段日志存储与批量打包格式。
  */
 
+#include "../common/write_trace.h"
 #include "disk_log_store.h"
 #include "group_proposal.h"
 
@@ -87,7 +88,11 @@ nuraft::ulong DiskLogStore::append(nuraft::ptr<nuraft::log_entry>& entry) {
         return group->first + offset;
     }
     Index index = 0;
+#ifdef STATEKV_WRITE_TRACE
+    trace::append(next_slot());
+#endif
     require(next_slot() < kLast && wal_->append(encode(entry), &index) == Status::Ok);
+    trace::mark('D', index);
     return index;
 }
 
@@ -101,14 +106,26 @@ nuraft::ptr<std::vector<nuraft::ptr<nuraft::log_entry>>> DiskLogStore::log_entri
     std::lock_guard<std::mutex> lock(mutex_);
     if (start < start_index() || end > next_slot() || start > end) return nullptr;
     auto result = nuraft::cs_new<std::vector<nuraft::ptr<nuraft::log_entry>>>();
+    trace::mark('R', start, end - start);
     for (auto i = start; i < end; ++i) result->push_back(read(i));
+    trace::mark('S', start, end - start);
     return result;
 }
 
 nuraft::ptr<nuraft::log_entry> DiskLogStore::entry_at(nuraft::ulong index) {
+#ifdef STATEKV_WRITE_TRACE
+    const auto start = trace::nowNs();
+#endif
     std::lock_guard<std::mutex> lock(mutex_);
+#ifdef STATEKV_WRITE_TRACE
+    const auto locked = trace::nowNs();
+#endif
     if (index && (index < start_index() || index >= next_slot())) return nullptr;
-    return read(index);
+    auto entry = read(index);
+#ifdef STATEKV_WRITE_TRACE
+    trace::last_read = {index, start, locked, trace::nowNs()};
+#endif
+    return entry;
 }
 
 nuraft::ulong DiskLogStore::term_at(nuraft::ulong index) {
@@ -244,7 +261,9 @@ void DiskLogStore::end_of_append_batch(nuraft::ulong first,
         return;
     }
     // append 已逐条同步。批次结束时再次确认底层仍可同步。
+    trace::mark('B', first);
     flush();
+    trace::mark('L', first);
 }
 
 }  // namespace statekv

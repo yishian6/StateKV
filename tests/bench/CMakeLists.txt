@@ -16,6 +16,8 @@ if(BUILD_TESTING)
     add_test(NAME statekv_bench_metrics COMMAND statekv_bench_metrics)
     if(TARGET kv_bench)
         find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
+        add_test(NAME statekv_bench_write_trace COMMAND ${Python3_EXECUTABLE} -B
+            ${CMAKE_CURRENT_SOURCE_DIR}/test_write_trace.py)
         add_test(NAME statekv_bench_provenance COMMAND ${Python3_EXECUTABLE} -B
             ${CMAKE_CURRENT_SOURCE_DIR}/provenance_test.py)
         add_test(NAME statekv_bench_failure COMMAND ${Python3_EXECUTABLE} -B
@@ -29,6 +31,9 @@ target_link_libraries(statekv_bench_progress PRIVATE statekv_proto RocksDB::rock
 
 # 只在独立 Release 基准中包裹真实 fdatasync，不改变生产 WAL。
 if(CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo)$")
+    add_executable(apply_bench apply_bench.cpp)
+    target_link_libraries(apply_bench PRIVATE statekv_kv)
+    target_link_options(apply_bench PRIVATE -Wl,--wrap=fdatasync)
     add_executable(wal_bench wal_bench.cpp)
     target_link_libraries(wal_bench PRIVATE statekv_wal bench_metrics)
     target_link_options(wal_bench PRIVATE -Wl,--wrap=fdatasync)
