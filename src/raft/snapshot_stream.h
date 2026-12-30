@@ -13,6 +13,12 @@ namespace statekv {
 class SnapshotStream {
 public:
     static StatusOr<std::unique_ptr<SnapshotStream>> sender(const SnapshotStore& store);
+    /// 在状态机所有者线程发布自动快照，仅在清单持久化成功后构建该代发送器。
+    static StatusOr<std::unique_ptr<SnapshotStream>> publishSender(
+        SnapshotStore& store, const SnapshotBoundary& boundary, SnapshotTimings& timings);
+    /// 完成已冻结的自动快照；不得与另一代发布或安装并行。
+    static StatusOr<std::unique_ptr<SnapshotStream>> finishSender(
+        SnapshotStore& store, const SnapshotStore::Capture& captured, SnapshotTimings& timings);
     // source.db_path 为接收节点根目录，身份与容量由本地配置提供。
     explicit SnapshotStream(KVStateMachine::Options source, Index applied);
     ~SnapshotStream();
@@ -30,6 +36,7 @@ public:
     std::string verifiedPath() const { return ready_ ? db_ : std::string{}; }
 
 private:
+    Status initSender(const SnapshotStore& store);
     Status layout();
     Status receive(const nuraft::snapshot&, Index, const nuraft::buffer&, bool, bool);
     KVStateMachine::Options source_;

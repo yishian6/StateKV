@@ -35,6 +35,10 @@ struct RaftNodeOptions {
     std::chrono::milliseconds request_timeout{1500};
     // 主节点合并当前排队命令，启用 NuRaft 单锁模式。
     bool group_commit = false;
+    /// 后台校验和发布自动快照。默认仍在应用线程完成。
+    bool async_snapshot = false;
+    /// 相邻快照最少相隔的日志数，必须大于保留窗口 5000。
+    std::int32_t snapshot_distance = 10000;
     /// 仅在隔离扩展构建中允许跟随者合并纯新增业务日志的同步。
     bool follower_batch = false;
     /// 隔离版的无日志 Get。

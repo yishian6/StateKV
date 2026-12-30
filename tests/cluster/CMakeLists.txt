@@ -43,6 +43,8 @@ recovery_test(followers)
 recovery_test(conflict)
 recovery_test(snapshot)
 recovery_test(snapshot_short)
+recovery_test(snapshot_worker)
+recovery_test(snapshot_async_install)
 if(CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo)$")
     target_sources(statekv-recovery-node PRIVATE node_fault.cpp)
     target_link_options(statekv-recovery-node PRIVATE
@@ -50,6 +52,12 @@ if(CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo)$")
     foreach(scenario single_slow batch_slow group_slow group_small group_cross group_error group_crash group_split_error
                      batch_sync batch_crash batch_tail batch_quorum snapshot_crash snapshot_before snapshot_after snapshot_error enospc eio sync manifest crash meta state)
         recovery_test(${scenario})
+    endforeach()
+    foreach(scenario snapshot_before snapshot_after snapshot_error)
+        add_test(NAME statekv_async_${scenario}
+            COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/recovery_test.py
+                $<TARGET_FILE:statekv-recovery-node> $<TARGET_FILE:statekv-cli> ${scenario} --async-snapshot)
+        set_tests_properties(statekv_async_${scenario} PROPERTIES TIMEOUT 100)
     endforeach()
 endif()
 

@@ -4,11 +4,12 @@
 #include <cstdlib>
 #include <string>
 #include <unistd.h>
-#include "raft/snapshot_store.h"
+#include "raft/snapshot_stream.h"
 
 namespace {
 thread_local int remaining = 0;
 thread_local bool crash = false;
+thread_local bool restore_previous = false;
 thread_local bool renamed = false;
 thread_local bool injected = false;
 thread_local std::string root;
@@ -48,6 +49,13 @@ int __wrap_fsync(int fd) {
     return intercept(target(fd), false, [&] { return __real_fsync(fd); });
 }
 int __wrap_rename(const char* from, const char* to) {
+    if (restore_previous && root + "/snapshots/MANIFEST" == to) {
+        // 模拟发布后读到另一份 CRC 合法的旧清单，发送器必须拒绝错代。
+        if (__real_rename(from, to) || __real_rename((root + "/previous").c_str(), to))
+            std::_Exit(99);
+        restore_previous = false;
+        return 0;
+    }
     return intercept(remaining && root + "/snapshots/MANIFEST" == to, true,
                      [&] { return __real_rename(from, to); });
 }
@@ -77,6 +85,13 @@ int main(int argc, char** argv) {
         return latest.status() == Status::Ok && latest.value().index == index ? 0 : 5;
     }
     if (machine.advanceAppliedIndex(index, 1, "config") != Status::Ok) return 6;
+    if (mode == "stale") {
+        restore_previous = true;
+        SnapshotTimings timings;
+        auto result = SnapshotStream::publishSender(
+            store, {index, 1, index, "config", machine.appliedPrefix()}, timings);
+        return !restore_previous && result.status() == Status::Corruption ? 0 : 9;
+    }
     crash = mode == "crash";
     remaining = std::atoi(argv[4]);
     const auto result = store.publish({index, 1, index, "config", machine.appliedPrefix()});

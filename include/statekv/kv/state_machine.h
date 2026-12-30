@@ -147,6 +147,17 @@ public:
     Status createCheckpoint(Index expected, const std::string& path,
                             std::int64_t* verification_us = nullptr);
 
+    /// 固定检查点及其校验信息。仅所有者可调用，返回的副本必须 verify 成功后才能发布。
+    struct CheckpointView {
+        Index index;
+        Prefix prefix;
+        std::string identity;
+        std::uint64_t clients;
+        /// 不访问活动库，允许在后台核验捕获的副本或更早的历史代。
+        Status verify(const std::string& path, Index expected, const Prefix& digest) const;
+    };
+    StatusOr<CheckpointView> captureCheckpoint(Index expected, const std::string& path);
+
     /// 在独立接收目录只读核验来源身份，不访问运行中的状态机。
     static Status verifyIncomingCheckpoint(const Options& source, Index expected,
                                            const Prefix& prefix);

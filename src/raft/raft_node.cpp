@@ -42,6 +42,7 @@ extern "C" void statekv_count_apply(std::size_t) __attribute__((weak));
 #include "snapshot_store.h"
 #include "snapshot_install.h"
 #include "snapshot_source.h"
+#include "snapshot_worker.h"
 #include <filesystem>
 #include "proposal_queue.h"
 #include "group_proposal.h"
@@ -299,7 +300,14 @@ public:
     OnlineInstall(RaftNodeOptions options, KVStateMachine& machine,
                   const std::shared_ptr<StateManager>& manager)
         : progress(machine.appliedIndex()), options_(std::move(options)),
-          machine_(machine), manager_(manager) {}
+          machine_(machine), manager_(manager) {
+        if (options.async_snapshot) worker = std::make_unique<SnapshotWorker>();
+    }
+
+    std::unique_ptr<SnapshotWorker> worker;
+    // 本地捕获到入队和远端最后一块的接收只能有一方进入。网络线程只尝试加锁。
+    std::mutex admission;
+    std::atomic<bool> installing{false};
 
     // launcher 返回前网络可能已接入。只发布一次弱引用，避免与共识对象互相持有。
     void attach(const nuraft::ptr<nuraft::raft_server>& raft) {
@@ -388,6 +396,14 @@ public:
             return Callback::ReturnNull;
         }
         if (req.is_done()) {
+            if (worker) {
+                std::unique_lock<std::mutex> guard(admission, std::try_to_lock);
+                if (!guard || worker->busy()) {
+                    receiver_.reset();
+                    return Callback::ReturnNull;
+                }
+                installing.store(true);
+            }
             auto staged = receiver_->stage(options_.node_id);
             receiver_.reset();
             if (staged.status() != Status::Ok) std::_Exit(EXIT_FAILURE);
@@ -401,6 +417,9 @@ public:
     StatusOr<Term> prepare(Index index) {
         using Result = StatusOr<Term>;
         if (!pending_ || pending_->index() != index) return Result(Status::StaleRequest);
+        // 到这里 NuRaft 已暂停 Apply，直到安装完成或拒绝才会恢复。
+        // 后台任务在接收最后一块时已被排除，不持 Raft 主锁等待工作线程。
+        installing.store(false);
         auto manager = manager_.lock();
         auto raft = raft_.lock();
         if (!manager || !raft) return Result(Status::Unavailable);
@@ -441,11 +460,25 @@ public:
         return SnapshotStore(options_.data_dir, options_.cluster_id, options_.node_id, machine_);
     }
 
+    // 只有唯一后台任务可提前持久化恢复边界。安装与下一轮回收均被排除，
+    // 已提交区间不可改写，崩溃时仍由实际 WAL 清单选择新旧边界。
+    Status prepareBackground(const SegmentedWal& wal, Index through) {
+        auto manager = manager_.lock();
+        if (!manager) return Status::Unavailable;
+        prepared_start_ = wal.startIndex();
+        return prepareLogCompaction(manager->metadata(), wal, through, published);
+    }
+
     Status compact(const SegmentedWal& wal, Index through) {
         auto manager = manager_.lock();
         if (!manager) return Status::Unavailable;
         if (!authorized || through != authorized) return Status::StaleRequest;
         authorized = 0;
+        if (worker) {
+            const auto term = wal.termAt(published.index);
+            return wal.startIndex() == prepared_start_ && term.status() == Status::Ok &&
+                   term.value() == published.term ? Status::Ok : Status::Corruption;
+        }
         return prepareLogCompaction(manager->metadata(), wal, through, published);
     }
 
@@ -456,6 +489,7 @@ public:
     std::atomic<Index> progress;
 
 private:
+    Index prepared_start_ = 0;
     RaftNodeOptions options_;
     KVStateMachine& machine_;
     std::weak_ptr<StateManager> manager_;
@@ -623,66 +657,126 @@ public:
 
     nuraft::ulong last_commit_index() override { return install_->progress.load(); }
 
-    void create_snapshot(nuraft::snapshot& s,
-                         nuraft::async_result<bool>::handler_type& when_done) override {
-        bool success = false;
-        nuraft::ptr<std::exception> error;
-        using Clock = std::chrono::steady_clock;
+    using SnapshotDone = nuraft::async_result<bool>::handler_type;
+    using Clock = std::chrono::steady_clock;
+
+    void stopSnapshots() {
+        if (!install_->worker) return;
+        {
+            std::lock_guard<std::mutex> guard(install_->admission);
+            stopping_ = true;
+        }
+        // 完成回调持有 NuRaft 的非拥有指针，必须在 launcher 关停前排空。
+        install_->worker->stop();
+    }
+
+    void create_snapshot(nuraft::snapshot& s, SnapshotDone& when_done) override {
         const auto started = Clock::now();
-        SnapshotTimings phases;
-        Clock::duration sender_time{};
         const auto config = s.get_last_config();
         const Index index = s.get_last_log_idx();
-        auto snapshots = install_->snapshots();
-        if (config && config->get_servers().size() == 3 && config->get_log_idx() <= index &&
-            std::all_of(config->get_servers().begin(), config->get_servers().end(),
-                        [](const auto& member) {
-                            return member && !member->is_new_joiner() && !member->is_learner();
-                        }) &&
-            !fatal_.load() && index == machine_.appliedIndex() && index > install_->reserved) {
-            const auto bytes = config->serialize();
-            SnapshotBoundary b{index, s.get_last_log_term(), config->get_log_idx(),
-                std::string(reinterpret_cast<const char*>(bytes->data_begin()), bytes->size()),
-                machine_.appliedPrefix()};
-            const auto status = snapshots.publish(b, true, &phases);
-            if (status == Status::Ok) {
-                const auto sender_start = Clock::now();
-                auto sender = SnapshotStream::sender(snapshots);
-                sender_time = Clock::now() - sender_start;
-                if (sender.status() != Status::Ok) std::_Exit(EXIT_FAILURE);
-                setSnapshot(nuraft::cs_new<nuraft::snapshot>(index, b.term, config),
-                            std::move(sender).value());
-                install_->published = std::move(b);
-                install_->authorized = index - install_->reserved;
-                success = true;
-            } else if (status != Status::Conflict) {
-                std::cerr << "snapshot publication failed at " << index << std::endl;
-                std::_Exit(EXIT_FAILURE);
-            }
+        const auto reject = [&] {
+            bool success = false;
+            nuraft::ptr<std::exception> error;
+            when_done(success, error);
+        };
+        std::unique_lock<std::mutex> guard(install_->admission);
+        if (stopping_ || install_->installing.load() || !config || config->get_servers().size() != 3 ||
+            config->get_log_idx() > index || fatal_.load() || index != machine_.appliedIndex() ||
+            index <= install_->reserved || (install_->worker && install_->worker->busy()) ||
+            !std::all_of(config->get_servers().begin(), config->get_servers().end(),
+                         [](const auto& member) {
+                             return member && !member->is_new_joiner() && !member->is_learner();
+                         })) {
+            guard.unlock();
+            return reject();
         }
-        const auto published = Clock::now();
-        when_done(success, error);
-        install_->authorized = 0;
-        const auto done = Clock::now();
+        const auto bytes = config->serialize();
+        SnapshotBoundary b{index, s.get_last_log_term(), config->get_log_idx(),
+            std::string(reinterpret_cast<const char*>(bytes->data_begin()), bytes->size()),
+            machine_.appliedPrefix()};
+        auto snapshots = install_->snapshots();
+        auto captured = snapshots.capture(b);
+        if (captured.status() != Status::Ok) std::_Exit(EXIT_FAILURE);
+        const auto frozen = Clock::now();
+        auto task = [this, snapshots, captured = std::move(captured).value(), config,
+                     started, frozen, done = when_done]() mutable {
+            finishSnapshot(snapshots, captured, config, started, frozen, done);
+        };
+        if (install_->worker) {
+            if (!install_->worker->submit(std::move(task))) std::_Exit(EXIT_FAILURE);
+            return;
+        }
+        guard.unlock();
+        task();
+    }
+
+    bool chk_create_snapshot() override {
+        return !fatal_.load() && (!install_->worker || !install_->worker->busy());
+    }
+
+private:
+    bool stopping_ = false;
+
+    void finishSnapshot(SnapshotStore& snapshots, const SnapshotStore::Capture& captured,
+                        const nuraft::ptr<nuraft::cluster_config>& config, Clock::time_point started,
+                        Clock::time_point frozen, SnapshotDone& done) {
         const auto micros = [](auto d) {
             return static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(d).count());
         };
+        const auto& b = captured.boundary();
+        SnapshotTimings phases;
+        phases.checkpoint_us = micros(frozen - started);
+#ifdef STATEKV_TEST_SMALL_SEGMENTS
+        if (install_->worker) {
+            const char* path = std::getenv("SKV_TRIGGER");
+            if (path) {
+                const auto gate = std::string(path) + ".snapshot-block";
+                if (std::filesystem::exists(gate)) {
+                    std::fprintf(stderr, "snapshot_frozen index=%llu\n", static_cast<unsigned long long>(b.index));
+                    const auto deadline = Clock::now() + std::chrono::seconds(15);
+                    while (std::filesystem::exists(gate)) {
+                        if (Clock::now() >= deadline) std::_Exit(EXIT_FAILURE);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    }
+                }
+            }
+        }
+#endif
+        auto sender = SnapshotStream::finishSender(snapshots, captured, phases);
+        bool success = sender.status() == Status::Ok;
+        const auto published = Clock::now();
+        if (success) {
+            install_->published = b;
+            const auto through = b.index - install_->reserved;
+            if (install_->worker &&
+                install_->prepareBackground(store_->committedLog(), through) != Status::Ok)
+                std::_Exit(EXIT_FAILURE);
+            setSnapshot(nuraft::cs_new<nuraft::snapshot>(b.index, b.term, config),
+                        std::move(sender).value());
+            install_->authorized = through;
+        } else if (sender.status() != Status::Conflict) {
+            std::cerr << "snapshot publication failed at " << b.index << std::endl;
+            std::_Exit(EXIT_FAILURE);
+        }
+        const auto prepared = Clock::now();
+        nuraft::ptr<std::exception> error;
+        done(success, error);
+        install_->authorized = 0;
+        const auto completed = Clock::now();
+        if (success && source_.collect(snapshots) != Status::Ok)
+            std::cerr << "snapshot cleanup deferred at " << b.index << std::endl;
         std::fprintf(stderr, "raft_snapshot us=%lld node=%u index=%llu ok=%d publish_us=%lld callback_us=%lld "
                      "previous_us=%lld checkpoint_us=%lld verify_us=%lld inventory_us=%lld "
-                     "manifest_us=%lld sender_us=%lld\n",
+                     "manifest_us=%lld sender_us=%lld background=%d prepare_us=%lld cleanup_us=%lld\n",
                      micros(started.time_since_epoch()), static_cast<unsigned>(install_->nodeId()),
-                     static_cast<unsigned long long>(index), success, micros(published - started),
-                     micros(done - published), static_cast<long long>(phases.previous_us),
+                     static_cast<unsigned long long>(b.index), success, micros(published - started),
+                     micros(completed - prepared), static_cast<long long>(phases.previous_us),
                      static_cast<long long>(phases.checkpoint_us), static_cast<long long>(phases.verify_us),
                      static_cast<long long>(phases.inventory_us), static_cast<long long>(phases.manifest_us),
-                     micros(sender_time));
-        if (success && source_.collect(snapshots) != Status::Ok)
-            std::cerr << "snapshot cleanup deferred at " << index << std::endl;
+                     static_cast<long long>(phases.sender_us), install_->worker != nullptr,
+                     micros(prepared - published), micros(Clock::now() - completed));
     }
 
-    bool chk_create_snapshot() override { return !fatal_.load(); }
-
-private:
     KVStateMachine& machine_;
     std::atomic<bool>& fatal_;
     nuraft::ptr<DiskLogStore> store_;
@@ -751,7 +845,8 @@ struct RaftNode::Impl {
         if (options.follower_batch || options.read_index)
             return Status::InvalidRequest;
 #endif
-        if (!RaftNodeOptions::supportsApplyBatch(options.apply_batch)) return Status::InvalidRequest;
+        if (options.snapshot_distance <= 5000 || !RaftNodeOptions::supportsApplyBatch(options.apply_batch))
+            return Status::InvalidRequest;
         if (options.data_dir.empty() || options.cluster_id.empty() ||
             options.members.size() != 3 || options.request_timeout.count() <= 0 ||
             options.node_id == 0 || findMember(options.node_id) == nullptr ||
@@ -901,7 +996,7 @@ struct RaftNode::Impl {
         nuraft::raft_params params;
         params.return_method_ = nuraft::raft_params::async_handler;
         params.parallel_log_appending_ = false;
-        params.snapshot_distance_ = 10000;
+        params.snapshot_distance_ = options.snapshot_distance;
         params.reserved_log_items_ = 5000;
         bool batch = options.group_commit;
         bool shared = batch;
@@ -1267,6 +1362,7 @@ struct RaftNode::Impl {
         if (worker.joinable()) {
             worker.join();
         }
+        if (state_machine) state_machine->stopSnapshots();
         if (launcher && raft && !launcher->shutdown()) {
             // 回调线程尚未退出时不能释放状态机。
             std::terminate();

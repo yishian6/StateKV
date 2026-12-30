@@ -14,7 +14,7 @@ class SnapshotSource {
     };
     using Pin = std::shared_ptr<const Published>;
     Pin published_;
-    // 发布和回收只有状态机所有者执行。读取线程持 Pin，不接触此列表。
+    // 调用方串行执行后台发布、回收和远端安装。读取线程持 Pin，不接触此列表。
     std::vector<std::pair<std::string, std::weak_ptr<const Published>>> retired_;
 
 public:

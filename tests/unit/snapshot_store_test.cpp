@@ -2,6 +2,8 @@
 #include <cstring>
 #include "raft/snapshot_source.h"
 #include <thread>
+#include <future>
+#include "raft/snapshot_worker.h"
 #include "command.pb.h"
 #include "statekv/common/crc32c.h"
 #include <random>
@@ -15,6 +17,65 @@
 namespace {
 using namespace statekv;
 namespace fs = std::filesystem;
+
+TEST(SnapshotWorkerTest, OneOutstandingTaskAndDrainBeforeStop) {
+    std::promise<void> entered, release;
+    auto gate = release.get_future();
+    std::atomic<bool> completed{false};
+    SnapshotWorker worker;
+    ASSERT_TRUE(worker.submit([&] {
+        entered.set_value();
+        gate.wait();
+        completed = true;
+    }));
+    entered.get_future().wait();
+    EXPECT_TRUE(worker.busy());
+    EXPECT_FALSE(worker.submit([] {}));
+    release.set_value();
+    worker.stop();
+    EXPECT_TRUE(completed);
+    EXPECT_FALSE(worker.busy());
+    EXPECT_FALSE(worker.submit([] {}));
+}
+
+TEST(SnapshotStoreTest, BackgroundPublicationRetainsCapturedProgressAndClientCount) {
+    test::TempDir root;
+    KVStateMachine::Options opts;
+    opts.db_path = root.path() + "/live";
+    opts.cluster_id = "local";
+    opts.node_id = 2;
+    auto opened = KVStateMachine::open(opts);
+    ASSERT_EQ(opened.status(), Status::Ok);
+    auto& machine = *opened.value();
+    SnapshotStore store(root.path(), "local", 2, machine);
+    ASSERT_EQ(machine.advanceAppliedIndex(1, 1, "cfg"), Status::Ok);
+    ASSERT_EQ(store.publish({1, 1, 1, "cfg", machine.appliedPrefix()}), Status::Ok);
+    ASSERT_EQ(machine.advanceAppliedIndex(2, 2, "next"), Status::Ok);
+    const auto prefix = machine.appliedPrefix();
+    auto frozen = store.capture({2, 2, 2, "next", prefix});
+    ASSERT_EQ(frozen.status(), Status::Ok);
+    SnapshotWorker worker;
+    std::promise<Status> finished;
+    ASSERT_TRUE(worker.submit([&] {
+        SnapshotTimings timings;
+        auto sender = SnapshotStream::finishSender(store, frozen.value(), timings);
+        finished.set_value(sender.status());
+    }));
+    v4::Command cmd;
+    cmd.set_format_version(1);
+    cmd.set_op(v4::Command::OP_PUT);
+    cmd.set_key("after");
+    cmd.set_client_id("new-client");
+    cmd.set_request_id(1);
+    EXPECT_EQ(machine.apply(3, cmd.SerializeAsString(), 2).status(), Status::Ok);
+    worker.stop();
+    EXPECT_EQ(finished.get_future().get(), Status::Ok);
+    auto published = store.loadLatest();
+    ASSERT_EQ(published.status(), Status::Ok);
+    EXPECT_EQ(published.value().index, 2U);
+    EXPECT_EQ(published.value().prefix, prefix);
+    EXPECT_EQ(machine.appliedIndex(), 3U);
+}
 
 TEST(SnapshotStoreTest, PublishesOnlyCompleteGenerations) {
     test::TempDir root;
@@ -43,7 +104,13 @@ TEST(SnapshotStoreTest, PublishesOnlyCompleteGenerations) {
     EXPECT_EQ(store.publish(b), Status::Conflict);
     EXPECT_EQ(store.loadLatest().value().index, 1U);
     b = {2, 2, 2, "second", machine.appliedPrefix()};
-    ASSERT_EQ(store.publish(b), Status::Ok);
+    SnapshotTimings timings;
+    auto published = SnapshotStream::publishSender(store, b, timings);
+    ASSERT_EQ(published.status(), Status::Ok);
+    auto reopened = SnapshotStream::sender(store);
+    ASSERT_EQ(reopened.status(), Status::Ok);
+    EXPECT_EQ(published.value()->generation(), reopened.value()->generation());
+    EXPECT_EQ(SnapshotStream::publishSender(store, b, timings).status(), Status::Conflict);
     ASSERT_TRUE(fs::exists(first / "db/CURRENT"));
     auto latest = store.loadLatest();
     ASSERT_EQ(latest.status(), Status::Ok);
@@ -63,6 +130,7 @@ TEST(SnapshotStoreTest, PublishesOnlyCompleteGenerations) {
     ASSERT_EQ(store.loadLatest().status(), Status::Ok);
     std::ofstream(current, std::ios::app) << "x";
     EXPECT_EQ(store.loadLatest().status(), Status::Corruption);
+    EXPECT_EQ(SnapshotStream::sender(store).status(), Status::Corruption);
     fs::resize_file(current, fs::file_size(current) - 1);
     ASSERT_EQ(store.loadLatest().status(), Status::Ok);
     std::ofstream(dir / "MANIFEST", std::ios::app) << "x";
@@ -108,8 +176,9 @@ protected:
             ASSERT_EQ(machine.apply(i + 1, last_command, 2).status(), Status::Ok);
         }
         SnapshotStore store(root.path(), "local", 2, machine);
-        ASSERT_EQ(store.publish({4, 2, 1, encoded, machine.appliedPrefix()}), Status::Ok);
-        auto result = SnapshotStream::sender(store);
+        SnapshotTimings timings;
+        auto result = SnapshotStream::publishSender(
+            store, {4, 2, 1, encoded, machine.appliedPrefix()}, timings);
         ASSERT_EQ(result.status(), Status::Ok);
         sender = std::move(result).value();
         bool last = true;

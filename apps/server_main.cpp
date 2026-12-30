@@ -35,12 +35,14 @@ void printUsage(const char* program) {
 #ifdef STATEKV_BATCH_APPLY
               << " [--apply-batch 1|4|8|16] [--follower-batch] [--read-index]"
 #endif
+              << " [--async-snapshot] [--snapshot-distance N]"
               << " [--init | --checkpoint-only]\n";
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+    statekv::RaftNodeOptions raft_options;
     bool initialize = false;
     bool checkpoint_only = false;
     std::size_t apply_batch = 1;
@@ -54,6 +56,16 @@ int main(int argc, char** argv) {
         const std::string argument = argv[index];
         if (argument == "--init") {
             initialize = true;
+        } else if (argument == "--async-snapshot") {
+            raft_options.async_snapshot = true;
+        } else if (argument == "--snapshot-distance" && index + 1 < argc) {
+            const std::string_view token(argv[++index]);
+            const auto end = token.data() + token.size();
+            const auto parsed = std::from_chars(token.data(), end, raft_options.snapshot_distance);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || raft_options.snapshot_distance <= 5000) {
+                printUsage(argv[0]);
+                return 2;
+            }
         } else if (argument == "--single-mutex") {
             single_mutex = true;
 #ifdef STATEKV_BATCH_APPLY
@@ -128,7 +140,6 @@ int main(int argc, char** argv) {
         std::cerr << "incomplete node storage, refusing initialization\n";
         return 1;
     }
-    statekv::RaftNodeOptions raft_options;
     raft_options.fresh = fresh;
     raft_options.apply_batch = apply_batch;
     raft_options.group_commit = group_commit;

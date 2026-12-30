@@ -410,19 +410,8 @@ StatusOr<std::unique_ptr<KVStateMachine>> KVStateMachine::open(Options options) 
 
 Status KVStateMachine::createCheckpoint(Index expected, const std::string& path,
                                         std::int64_t* verification_us) {
-    if (expected == 0 || path.empty() || path.front() != '/' ||
-        path.find('\0') != std::string::npos) {
-        return Status::InvalidRequest;
-    }
-    if (expected != applied_index_) return Status::Conflict;
-
-    rocksdb::Checkpoint* raw = nullptr;
-    const auto created = rocksdb::Checkpoint::Create(db_.get(), &raw);
-    std::unique_ptr<rocksdb::Checkpoint> checkpoint(raw);
-    if (!created.ok()) return storageFailure(created);
-    const auto saved = checkpoint->CreateCheckpoint(path);
-    if (!saved.ok()) return storageFailure(saved);
-
+    auto captured = captureCheckpoint(expected, path);
+    if (captured.status() != Status::Ok) return captured.status();
     const auto start = std::chrono::steady_clock::now();
     const auto status = verifyCheckpoint(path, expected, prefix_);
     if (verification_us) {
@@ -430,6 +419,25 @@ Status KVStateMachine::createCheckpoint(Index expected, const std::string& path,
             std::chrono::steady_clock::now() - start).count();
     }
     return status;
+}
+
+StatusOr<KVStateMachine::CheckpointView> KVStateMachine::captureCheckpoint(
+        Index expected, const std::string& path) {
+    using Result = StatusOr<CheckpointView>;
+    if (expected == 0 || path.empty() || path.front() != '/' ||
+        path.find('\0') != std::string::npos) {
+        return Result(Status::InvalidRequest);
+    }
+    if (expected != applied_index_) return Result(Status::Conflict);
+
+    rocksdb::Checkpoint* raw = nullptr;
+    const auto created = rocksdb::Checkpoint::Create(db_.get(), &raw);
+    std::unique_ptr<rocksdb::Checkpoint> checkpoint(raw);
+    if (!created.ok()) return Result(storageFailure(created));
+    const auto saved = checkpoint->CreateCheckpoint(path);
+    if (!saved.ok()) return Result(storageFailure(saved));
+
+    return Result(CheckpointView{expected, prefix_, identity_, client_count_});
 }
 
 static Status verifyCopy(const std::string& path, Index expected,
@@ -454,6 +462,12 @@ static Status verifyCopy(const std::string& path, Index expected,
         return Status::Corruption;
     }
     return Status::Ok;
+}
+
+Status KVStateMachine::CheckpointView::verify(
+        const std::string& path, Index expected, const Prefix& digest) const {
+    if (expected > index || (expected == index && digest != prefix)) return Status::Corruption;
+    return verifyCopy(path, expected, digest, identity, clients, expected == index);
 }
 
 Status KVStateMachine::verifyCheckpoint(const std::string& path, Index expected,
