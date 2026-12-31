@@ -1,14 +1,19 @@
 find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
 
-add_test(NAME statekv_three_node_cluster
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/cluster_test.py
-            $<TARGET_FILE:statekv-server> $<TARGET_FILE:statekv-cli>)
-set_tests_properties(statekv_three_node_cluster PROPERTIES TIMEOUT 180)
+function(statekv_cluster_case name)
+    add_test(NAME statekv_three_node_${name}
+        COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/cluster_test.py
+                $<TARGET_FILE:statekv-server> $<TARGET_FILE:statekv-cli> ${ARGN})
+    set_tests_properties(statekv_three_node_${name} PROPERTIES TIMEOUT 180)
+endfunction()
 
-add_test(NAME statekv_three_node_group_commit
-    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/cluster_test.py
-            $<TARGET_FILE:statekv-server> $<TARGET_FILE:statekv-cli> --group-commit)
-set_tests_properties(statekv_three_node_group_commit PROPERTIES TIMEOUT 180)
+if(STATEKV_BATCH_APPLY)
+    statekv_cluster_case(baseline --baseline)
+    statekv_cluster_case(cluster --expect-read-index)
+else()
+    statekv_cluster_case(cluster --expect-log-read)
+endif()
+statekv_cluster_case(group_commit --group-commit)
 
 add_test(NAME statekv_state_binding
     COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/state_binding_test.py
@@ -81,6 +86,7 @@ if(CMAKE_CXX_FLAGS MATCHES "-fsanitize=address")
 endif()
 
 if(STATEKV_BATCH_APPLY)
+    recovery_test(follower_catchup)
     recovery_test(read_index)
     recovery_test(read_index_rpc)
     set(apply_scenarios batch group_config group_follower batch_apply_snapshot snapshot_restart_history)

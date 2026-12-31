@@ -77,6 +77,9 @@ public:
     /// 一次发布整个替换后缀，失败不暴露半批。
     Status replaceSuffix(Index index, const std::vector<WalEntry>& batch);
 
+    /// 唯一快照工作线程预写单段保留后缀，不改变可见边界。仅 compact 可发布。
+    Status prepareCompact(Index last_index);
+
     /// 清理到 last_index（含）；保留 > last_index 的记录。
     Status compact(Index last_index);
 

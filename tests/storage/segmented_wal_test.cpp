@@ -707,3 +707,63 @@ TEST(WalBatch, BlockScanStopsAtSegmentAndRejectsDamagedPayload) {
     EXPECT_EQ(wal->entries(1, 5, true).status(), Status::Corruption);
     EXPECT_TRUE(wal->failed());
 }
+
+TEST(SegmentedWal, PreparedSuffixCannotResurrectOverwrittenOrRolledRecords) {
+    for (bool roll : {false, true}) {
+        TempDir root;
+        auto wal = OpenWal(root.path(), 256);
+        ASSERT_EQ(wal->appendBatch({MakeEntry(1, "one"), MakeEntry(1, "two"),
+                                    MakeEntry(1, "obsolete")}).status(), Status::Ok);
+        ASSERT_EQ(wal->prepareCompact(1), Status::Ok);
+        if (roll) {
+            ASSERT_EQ(wal->append(MakeEntry(2, std::string(180, 'r'))), Status::Ok);
+            ASSERT_EQ(wal->segmentCount(), 2U);
+        } else {
+            ASSERT_EQ(wal->writeAt(3, MakeEntry(2, "changed")), Status::Ok);
+        }
+        ASSERT_EQ(wal->compact(1), Status::Ok);
+        wal.reset();
+        wal = OpenWal(root.path(), 256);
+        EXPECT_EQ(wal->startIndex(), 2U);
+        EXPECT_EQ(wal->entryAt(2).value().payload, "two");
+        EXPECT_EQ(wal->entryAt(3).value().payload, roll ? "obsolete" : "changed");
+        if (roll) { EXPECT_EQ(wal->entryAt(4).value().payload, std::string(180, 'r')); }
+    }
+}
+
+TEST(SegmentedWal, PrepareRacesWithAppendsAndChecksEveryRetainedRecord) {
+    TempDir root;
+    auto wal = OpenWal(root.path());
+    ASSERT_EQ(wal->appendBatch({MakeEntry(1, "base"), MakeEntry(1, "keep")}).status(), Status::Ok);
+    auto prepare = std::async(std::launch::async, [&] { return wal->prepareCompact(1); });
+    for (Index i = 3; i <= 20; ++i)
+        ASSERT_EQ(wal->append(MakeEntry(2, std::to_string(i))), Status::Ok);
+    ASSERT_EQ(prepare.get(), Status::Ok);
+    ASSERT_EQ(wal->compact(1), Status::Ok);
+    wal.reset();
+    wal = OpenWal(root.path());
+    EXPECT_EQ(wal->entryAt(2).value().payload, "keep");
+    for (Index i = 3; i <= 20; ++i)
+        EXPECT_EQ(wal->entryAt(i).value().payload, std::to_string(i));
+    auto path = root.path() + "/wal-2.seg";
+    auto bytes = ReadBinary(path);
+    ASSERT_FALSE(bytes.empty());
+    bytes.back() ^= 1;
+    WriteBinary(path, bytes);
+    EXPECT_EQ(wal->prepareCompact(2), Status::Corruption);
+    EXPECT_TRUE(wal->failed());
+}
+
+TEST(SegmentedWal, TruncatedDraftNeverReplacesDurableLog) {
+    TempDir root;
+    auto wal = OpenWal(root.path());
+    ASSERT_EQ(wal->appendBatch({MakeEntry(1, "base"), MakeEntry(1, "kept")}).status(), Status::Ok);
+    ASSERT_EQ(wal->prepareCompact(1), Status::Ok);
+    std::filesystem::resize_file(root.path() + "/wal-2.seg", 28);
+    EXPECT_EQ(wal->compact(1), Status::Corruption);
+    EXPECT_TRUE(wal->failed());
+    wal.reset();
+    wal = OpenWal(root.path());
+    EXPECT_EQ(wal->startIndex(), 1U);
+    EXPECT_EQ(wal->entryAt(2).value().payload, "kept");
+}

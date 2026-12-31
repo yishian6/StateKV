@@ -10,6 +10,27 @@ permissions:
   contents: read
 
 jobs:
+  nuraft:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: eBay/NuRaft
+          ref: 0563f31059cae5b45d2cb57576916984d9513630 # v3.0.0
+          path: third_party/NuRaft-3.0.0
+          persist-credentials: false
+      - name: Build and verify NuRaft extensions
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build patch libboost-system-dev libssl-dev zlib1g-dev
+          bash patches/build_apply.sh
+          prefix=third_party/install/nuraft-apply
+          cmp patches/commit_batch.hxx "$prefix/include/libnuraft/commit_batch.hxx"
+          cmp patches/follower_batch.hxx "$prefix/include/libnuraft/follower_batch.hxx"
+          nm -C --defined-only "$prefix/lib/libnuraft.a" > build/symbols.txt
+          grep -F 'nuraft::raft_server::start_read_index(' build/symbols.txt
+
   test:
     runs-on: ubuntu-24.04
     strategy:
@@ -30,7 +51,7 @@ jobs:
 
   release:
     if: github.ref_type == 'tag'
-    needs: test
+    needs: [test, nuraft]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

@@ -346,7 +346,11 @@ KVStateMachine::~KVStateMachine() = default;
 
 bool KVStateMachine::extendPrefix(Prefix& prefix, Index index, Term term,
                                   bool configuration, std::string_view payload) {
-    std::string encoded(reinterpret_cast<const char*>(prefix.data()), prefix.size());
+    if (payload.size() > std::numeric_limits<std::uint32_t>::max()) return false;
+    // 固定头依次为前缀、索引、任期、配置标记和长度。避免逐字段扩容。
+    std::string encoded;
+    encoded.reserve(prefix.size() + 8 + 8 + 1 + 4 + payload.size());
+    encoded.append(reinterpret_cast<const char*>(prefix.data()), prefix.size());
     AppendUint64(encoded, index);
     AppendUint64(encoded, term);
     encoded.push_back(configuration ? 1 : 0);

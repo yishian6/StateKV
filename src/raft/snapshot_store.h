@@ -31,9 +31,11 @@ public:
         : root_(root), cluster_(cluster), node_(node), machine_(machine) {}
 
     // 仅由发布者对已经结束所有发送会话的旧代调用。
-    Status retire(const std::string& generation) const;
+    // active_work 必须来自完成恢复或持久化切换后的 installed；为空时不删除工作库。
+    Status retire(const std::string& generation, const std::string& active_work = {}) const;
     // 仅允许在完成恢复校验且网络尚未启动时调用，此时没有发送会话。
-    Status collectOnStartup(const std::string& verified_generation) const;
+    Status collectOnStartup(const std::string& verified_generation,
+                            const std::string& active_work) const;
     class Capture {
         friend class SnapshotStore;
         SnapshotBoundary boundary_;

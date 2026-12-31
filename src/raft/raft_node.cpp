@@ -638,12 +638,20 @@ public:
     bool apply_snapshot(nuraft::snapshot& s) override {
         auto sender = install_->activate(s);
         if (sender.status() != Status::Ok) return false;
-        setSnapshot(nuraft::cs_new<nuraft::snapshot>(s.get_last_log_idx(), s.get_last_log_term(),
-                                                     s.get_last_config()), std::move(sender).value());
+        source_.installed(nuraft::cs_new<nuraft::snapshot>(s.get_last_log_idx(), s.get_last_log_term(),
+                                                           s.get_last_config()), std::move(sender).value());
+        std::fprintf(stderr, "raft_install node=%u index=%llu count=%llu\n", install_->nodeId(),
+                     static_cast<unsigned long long>(s.get_last_log_idx()), ++install_count_);
+        if (source_.collect(install_->snapshots()) != Status::Ok)
+            std::cerr << "snapshot cleanup deferred after install" << std::endl;
         return true;
     }
 
     nuraft::ptr<nuraft::snapshot> last_snapshot() override { return source_.latest(); }
+
+    void restoreWork(const std::string& generation, const std::string& latest) {
+        source_.restoreWork(generation, latest);
+    }
 
     void setSnapshot(nuraft::ptr<nuraft::snapshot> snapshot, std::unique_ptr<SnapshotStream> stream) {
         source_.publish(std::move(snapshot), std::move(stream));
@@ -746,12 +754,17 @@ private:
         auto sender = SnapshotStream::finishSender(snapshots, captured, phases);
         bool success = sender.status() == Status::Ok;
         const auto published = Clock::now();
+        long long prewrite_us = 0;
         if (success) {
             install_->published = b;
             const auto through = b.index - install_->reserved;
-            if (install_->worker &&
-                install_->prepareBackground(store_->committedLog(), through) != Status::Ok)
-                std::_Exit(EXIT_FAILURE);
+            if (install_->worker) {
+                if (install_->prepareBackground(store_->committedLog(), through) != Status::Ok)
+                    std::_Exit(EXIT_FAILURE);
+                const auto start = Clock::now();
+                if (store_->prepareCompact(through) != Status::Ok) std::_Exit(EXIT_FAILURE);
+                prewrite_us = micros(Clock::now() - start);
+            }
             setSnapshot(nuraft::cs_new<nuraft::snapshot>(b.index, b.term, config),
                         std::move(sender).value());
             install_->authorized = through;
@@ -768,14 +781,14 @@ private:
             std::cerr << "snapshot cleanup deferred at " << b.index << std::endl;
         std::fprintf(stderr, "raft_snapshot us=%lld node=%u index=%llu ok=%d publish_us=%lld callback_us=%lld "
                      "previous_us=%lld checkpoint_us=%lld verify_us=%lld inventory_us=%lld "
-                     "manifest_us=%lld sender_us=%lld background=%d prepare_us=%lld cleanup_us=%lld\n",
+                     "manifest_us=%lld sender_us=%lld background=%d prepare_us=%lld cleanup_us=%lld prewrite_us=%lld\n",
                      micros(started.time_since_epoch()), static_cast<unsigned>(install_->nodeId()),
                      static_cast<unsigned long long>(b.index), success, micros(published - started),
                      micros(completed - prepared), static_cast<long long>(phases.previous_us),
                      static_cast<long long>(phases.checkpoint_us), static_cast<long long>(phases.verify_us),
                      static_cast<long long>(phases.inventory_us), static_cast<long long>(phases.manifest_us),
                      static_cast<long long>(phases.sender_us), install_->worker != nullptr,
-                     micros(prepared - published), micros(Clock::now() - completed));
+                     micros(prepared - published) - prewrite_us, micros(Clock::now() - completed), prewrite_us);
     }
 
     KVStateMachine& machine_;
@@ -783,6 +796,7 @@ private:
     nuraft::ptr<DiskLogStore> store_;
     std::shared_ptr<OnlineInstall> install_;
     SnapshotSource source_;
+    unsigned long long install_count_ = 0;
 #ifdef STATEKV_BATCH_APPLY
     std::vector<ApplyResult> prepared_;
     Index next_result_ = 0;
@@ -791,6 +805,16 @@ private:
 };
 
 }  // namespace
+
+RaftNodeOptions::RaftNodeOptions(Profile profile) {
+    // 原版 NuRaft 不提供批量提交回调和 ReadIndex，保留完整基线路径。
+    if (profile == Profile::Baseline || !supportsApplyBatch(8)) return;
+    group_commit = true;
+    apply_batch = 8;
+    follower_batch = true;
+    read_index = true;
+    async_snapshot = true;
+}
 
 bool RaftNodeOptions::supportsApplyBatch(std::size_t limit) noexcept {
 #ifdef STATEKV_BATCH_APPLY
@@ -989,7 +1013,10 @@ struct RaftNode::Impl {
             if (snap_config->get_log_idx() != saved.config_index) return Status::Corruption;
             const auto confirmed = startup_sender->confirmCurrent(snapshots);
             if (confirmed != Status::Ok) return confirmed;
-            if (snapshots.collectOnStartup(startup_sender->generation()) != Status::Ok)
+            const auto active_work = installed.status() == Status::Ok
+                ? installed.value().generation() : std::string{};
+            state_machine->restoreWork(active_work, startup_sender->generation());
+            if (snapshots.collectOnStartup(startup_sender->generation(), active_work) != Status::Ok)
                 std::cerr << "deferred cleanup of retired snapshot generations" << std::endl;
             state_machine->setSnapshot(nuraft::cs_new<nuraft::snapshot>(
                 saved.index, saved.term, snap_config), std::move(startup_sender));
@@ -1001,6 +1028,8 @@ struct RaftNode::Impl {
         nuraft::raft_params params;
         params.return_method_ = nuraft::raft_params::async_handler;
         params.parallel_log_appending_ = false;
+        // 追赶时 NuRaft 默认可发 100 条，超过 WAL 合批上限会使整批退回逐条刷盘。
+        if (options.follower_batch) params.with_max_append_size(SegmentedWal::kGroupEntries);
         params.snapshot_distance_ = options.snapshot_distance;
         params.reserved_log_items_ = RaftNodeOptions::kReservedLogItems;
         bool batch = options.group_commit;
@@ -1372,6 +1401,16 @@ struct RaftNode::Impl {
             // 回调线程尚未退出时不能释放状态机。
             std::terminate();
         }
+#ifdef STATEKV_BATCH_APPLY
+        // 汇总输出避免逐 RPC 日志影响追赶性能。
+        if (options.follower_batch && log_store && raft) {
+            const auto stats = log_store->followerStats();
+            std::cerr << "raft_follower node=" << options.node_id << " batches=" << stats.batches
+                      << " records=" << stats.records << " max_entries=" << stats.max_entries
+                      << " over_count=" << stats.over_count << " over_bytes=" << stats.over_bytes
+                      << " invalid=" << stats.invalid << " discontinuous=" << stats.discontinuous << '\n';
+        }
+#endif
         launcher.reset();
         raft.reset();
     }

@@ -167,7 +167,7 @@ Result SnapshotStore::loadVerified(Manifest& m,
     return Result(Status::Unavailable);
 }
 
-Status SnapshotStore::retire(const std::string& generation) const try {
+Status SnapshotStore::retire(const std::string& generation, const std::string& active_work) const try {
     if (!generationName(generation)) return Status::InvalidRequest;
     const auto dir = fs::absolute(root_) / "snapshots";
     Manifest current;
@@ -175,16 +175,24 @@ Status SnapshotStore::retire(const std::string& generation) const try {
     if (status != Status::Ok) return status;
     if (current.generation() == generation) return Status::Conflict;
     const auto path = dir / generation;
-    // 已安装的工作库还可能是恢复起点，常规回收不删除这类目录。
-    if (fs::exists(fs::symlink_status(path / "work"))) return Status::Ok;
     if (!fs::is_directory(fs::symlink_status(path))) return Status::Corruption;
+    if (fs::exists(fs::symlink_status(path / "work"))) {
+        // 本地发布只切换发送代，不会切换活动库。旧版本未写代内清单的目录保守保留。
+        if (generation == active_work || !generationName(active_work)) return Status::Ok;
+        Manifest marker;
+        if (readManifest(path / "MANIFEST", marker) != Status::Ok ||
+            marker.version() != 1 || marker.generation() != generation ||
+            marker.cluster() != cluster_ || marker.node() != node_ ||
+            !marker.index() || marker.index() >= current.index()) return Status::Ok;
+    }
     fs::remove_all(path);
     return syncDir(dir) ? Status::Ok : Status::Unavailable;
 } catch (const fs::filesystem_error&) {
     return Status::Unavailable;
 }
 
-Status SnapshotStore::collectOnStartup(const std::string& verified_generation) const try {
+Status SnapshotStore::collectOnStartup(const std::string& verified_generation,
+                                       const std::string& active_work) const try {
     const auto dir = fs::absolute(root_) / "snapshots";
     // 保留已核验的发送代。retire 删除每个候选前还会检查磁盘上的当前代。
     if (!generationName(verified_generation)) return Status::InvalidRequest;
@@ -192,13 +200,13 @@ Status SnapshotStore::collectOnStartup(const std::string& verified_generation) c
     if (!syncDir(dir)) return Status::Unavailable;
     for (const auto& entry : fs::directory_iterator(dir)) {
         const auto name = entry.path().filename().string();
-        if (name == verified_generation || !generationName(name) ||
+        if (name == verified_generation || name == active_work || !generationName(name) ||
             !fs::is_directory(entry.symlink_status())) continue;
         Manifest marker;
         if (readManifest(entry.path() / "MANIFEST", marker) != Status::Ok ||
             marker.generation() != name || marker.node() != node_ ||
             marker.cluster() != cluster_ || marker.version() != 1) continue;
-        const auto removed = retire(name);
+        const auto removed = retire(name, active_work);
         if (removed != Status::Ok) return removed;
     }
     return Status::Ok;
@@ -566,7 +574,9 @@ Candidate SnapshotStream::stage(NodeId receiver) try {
     Manifest working;
     status = inventory(work, working, true);
     if (status != Status::Ok) return Candidate(status);
-    if (!syncDir(work) || !syncDir(db) || !syncDir(gen) || !syncDir(dir) || !syncDir(staging_))
+    // 代内清单仅标识目录归属；安装意图与外层清单仍由 prepare/finish 发布。
+    if (!syncDir(work) || !syncDir(db) || commit(gen, candidate) != Status::Ok ||
+        !syncDir(dir) || !syncDir(staging_))
         return Candidate(Status::Unavailable);
     return Candidate(std::move(candidate));
 } catch (const fs::filesystem_error&) {

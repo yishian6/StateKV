@@ -413,6 +413,16 @@ struct SegmentedWal::Impl {
     bool active_has_records = false;
     std::deque<RecordLocation> records;
 
+    // 未发布段不属于任何 MANIFEST。滚段、覆盖和安装都会推进 generation，
+    // 只有同代纯追加允许沿用这份副本。
+    struct Prepared {
+        Index through;
+        std::uint64_t generation, id, offset;
+        UniqueFd fd;
+        std::deque<RecordLocation> locations;
+    };
+    std::unique_ptr<Prepared> prepared;
+
     explicit Impl(Options wal_options)
         : options(std::move(wal_options)),
           directory(options.directory),
@@ -748,8 +758,15 @@ struct SegmentedWal::Impl {
     // 范围由持锁调用方校验。只使用已建立的索引定位，磁盘长度不能决定分配量。
     Status readRangeLocked(Index begin, Index end, std::vector<WalRecord>& out,
                            bool one_block = false) const {
+        return readBlocks(records, startIndexLocked(), begin, end, one_block, &out, nullptr, -1);
+    }
+
+    // 普通读取返回解码记录，后台复制则原样写入已经逐条校验的块。
+    Status readBlocks(const std::deque<RecordLocation>& locations, Index first_index,
+                      Index begin, Index end, bool one_block, std::vector<WalRecord>* out,
+                      Prepared* draft, int pinned) const {
         const auto at = [&](Index i) -> const RecordLocation& {
-            return records[static_cast<std::size_t>(i - startIndexLocked())];
+            return locations[static_cast<std::size_t>(i - first_index)];
         };
         std::string bytes;
         while (begin < end) {
@@ -765,10 +782,14 @@ struct SegmentedWal::Impl {
                 size += length;
                 ++limit;
             }
-            const UniqueFd fd(::open(segmentPath(directory, first.file_id).c_str(), O_RDONLY));
-            if (!fd) return Status::Unavailable;
+            UniqueFd fd;
+            if (!draft) {
+                fd.reset(::open(segmentPath(directory, first.file_id).c_str(), O_RDONLY));
+                if (!fd) return Status::Unavailable;
+            }
             bytes.resize(size);
-            if (!preadAll(fd.get(), first.offset, bytes.data(), size)) return Status::Unavailable;
+            if (!preadAll(draft ? pinned : fd.get(), first.offset, bytes.data(), size))
+                return Status::Unavailable;
             std::string_view remaining(bytes);
             for (; begin < limit; ++begin) {
                 const auto& loc = at(begin);
@@ -778,12 +799,61 @@ struct SegmentedWal::Impl {
                 if (!decodeRecordHeader(header, parsed) || parsed.index != begin ||
                     parsed.term != loc.term || parsed.payload_len != loc.payload_len ||
                     !verifyRecordCrc(header, payload, parsed.crc)) return Status::Corruption;
-                out.push_back({begin, parsed.term, parsed.type, std::string(payload)});
+                if (out) out->push_back({begin, parsed.term, parsed.type, std::string(payload)});
                 remaining.remove_prefix(kRecordHeaderSize + loc.payload_len);
+            }
+            if (draft) {
+                if (!pwriteAll(draft->fd.get(), draft->offset, bytes.data(), size))
+                    return Status::Unavailable;
+                draft->offset += size;
             }
             if (one_block) break;
         }
         return Status::Ok;
+    }
+
+    Status discardPreparedLocked() {
+        auto old = std::move(prepared);
+        if (old && ::unlink(segmentPath(directory, old->id).c_str()) != 0 && errno != ENOENT)
+            return failLocked(Status::Unavailable);
+        return Status::Ok;
+    }
+
+    Status prepareCompact(Index through) {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (failed || discardPreparedLocked() != Status::Ok) return Status::Unavailable;
+        const auto end = nextIndexLocked();
+        if (segments.size() != 1 || through <= base_index || through >= end - 1)
+            return Status::Ok;
+        // 固定旧段 inode 和索引副本。追加只写 end 之后，换代即使删除旧文件，
+        // 也不会让后台读取混入另一代的数据。预留文件号避免与前台滚段冲突。
+        UniqueFd pinned(::open(segmentPath(directory, active_file_id).c_str(), O_RDONLY | O_CLOEXEC));
+        if (!pinned) return failLocked(Status::Unavailable);
+        auto draft = std::make_unique<Prepared>();
+        draft->through = through;
+        draft->generation = generation;
+        draft->id = next_file_id++;
+        draft->locations.assign(records.begin() + (through - base_index), records.end());
+        lock.unlock();
+
+        auto status = createSegmentFile(draft->id, through + 1, draft->fd, draft->offset);
+        if (status == Status::Ok)
+            status = readBlocks(draft->locations, through + 1, through + 1, end,
+                                false, nullptr, draft.get(), pinned.get());
+        if (status == Status::Ok && ::fsync(draft->fd.get()) != 0) status = Status::Unavailable;
+        if (status != Status::Ok) {
+            lock.lock();
+            return failLocked(status);
+        }
+        const auto shift = draft->locations.front().offset - kSegmentHeaderSize;
+        for (auto& loc : draft->locations) {
+            loc.file_id = draft->id;
+            loc.offset -= shift;
+        }
+        lock.lock();
+        if (failed || discardPreparedLocked() != Status::Ok) return Status::Unavailable;
+        prepared = std::move(draft);
+        return prepared->generation == generation ? Status::Ok : discardPreparedLocked();
     }
 
     Status publishNewGenerationLocked(const std::vector<WalRecord>& source,
@@ -793,8 +863,8 @@ struct SegmentedWal::Impl {
                                       std::uint64_t& new_active_offset,
                                       bool& new_active_has_records,
                                       std::deque<RecordLocation>& new_records,
-                                      std::uint64_t& allocated_next_file_id) {
-        if (source.empty()) {
+                                      std::uint64_t& allocated_next_file_id, Prepared* draft) {
+        if (source.empty() && !draft) {
             const std::uint64_t first_id = allocated_next_file_id;
             UniqueFd fd;
             std::uint64_t offset = 0;
@@ -818,6 +888,14 @@ struct SegmentedWal::Impl {
             std::uint64_t current_base = 0;
             std::uint64_t current_offset = 0;
             bool current_has_records = false;
+            if (draft) {
+                current_fd = std::move(draft->fd);
+                current_id = draft->id;
+                current_base = new_base + 1;
+                current_offset = draft->offset;
+                current_has_records = true;
+                new_records.swap(draft->locations);
+            }
             // current_offset 包含缓冲中的记录。切段和发布前必须先写清缓冲。
             std::string pending;
             const auto writePending = [&] {
@@ -827,7 +905,7 @@ struct SegmentedWal::Impl {
                 pending.clear();
                 return true;
             };
-            Index expected = static_cast<Index>(new_base + 1);
+            Index expected = new_base + 1 + new_records.size();
             for (const auto& record : source) {
                 if (record.index != expected) {
                     if (current_fd) {
@@ -870,7 +948,7 @@ struct SegmentedWal::Impl {
                 current_has_records = true;
                 ++expected;
             }
-            if (!writePending() || ::fsync(current_fd.get()) != 0) {
+            if (!writePending() || (!source.empty() && ::fsync(current_fd.get()) != 0)) {
                 return failLocked(Status::Unavailable);
             }
             new_segments.push_back(SegmentInfo{current_id, current_base, 0});
@@ -899,7 +977,8 @@ struct SegmentedWal::Impl {
     }
 
     Status rewriteGenerationLocked(const std::vector<WalRecord>& source,
-                                   std::uint64_t new_base, std::uint64_t new_base_term) {
+                                   std::uint64_t new_base, std::uint64_t new_base_term,
+                                   Prepared* draft = nullptr) {
         std::vector<SegmentInfo> new_segments;
         UniqueFd new_active_fd;
         std::uint64_t new_active_id = 0;
@@ -909,7 +988,7 @@ struct SegmentedWal::Impl {
         std::uint64_t allocated_next = next_file_id;
         const auto status = publishNewGenerationLocked(
             source, new_base, new_base_term, new_segments, new_active_fd, new_active_id,
-            new_active_offset, new_active_has_records, new_records, allocated_next);
+            new_active_offset, new_active_has_records, new_records, allocated_next, draft);
         if (status != Status::Ok) {
             return status;
         }
@@ -1068,15 +1147,31 @@ struct SegmentedWal::Impl {
             new_base_term =
                 records[static_cast<std::size_t>(last_index - startIndexLocked())].term;
         }
+        if (prepared && (prepared->generation != generation || prepared->through != last_index)) {
+            if (discardPreparedLocked() != Status::Ok) return Status::Unavailable;
+        }
+        // 同代内只有追加。切换前补齐预写之后的尾部，仍走统一的文件同步、
+        // 目录同步和 MANIFEST 原子发布路径。发布失败时不得删除可能已生效的段。
+        auto draft = std::move(prepared);
+        if (draft) {
+            // 预写与发布相隔一个回调，拒绝发布路径已丢失、替换或长度异常的段。
+            struct stat file{}, path{};
+            if (::fstat(draft->fd.get(), &file) ||
+                ::lstat(segmentPath(directory, draft->id).c_str(), &path))
+                return failLocked(Status::Unavailable);
+            if (file.st_dev != path.st_dev || file.st_ino != path.st_ino ||
+                static_cast<std::uint64_t>(file.st_size) != draft->offset)
+                return failLocked(Status::Corruption);
+        }
         std::vector<WalRecord> retained;
-        const Index first = last_index + 1;
+        const Index first = last_index + 1 + (draft ? draft->locations.size() : 0);
         if (first < nextIndexLocked()) {
             const Index begin = first > startIndexLocked() ? first : startIndexLocked();
             retained.reserve(static_cast<std::size_t>(nextIndexLocked() - begin));
             const auto status = readRangeLocked(begin, nextIndexLocked(), retained);
             if (status != Status::Ok) return failLocked(status);
         }
-        return rewriteGenerationLocked(retained, last_index, new_base_term);
+        return rewriteGenerationLocked(retained, last_index, new_base_term, draft.get());
     }
 
     Status flushLocked() {
@@ -1139,6 +1234,10 @@ Status SegmentedWal::writeAt(Index index, const WalEntry& entry) {
 Status SegmentedWal::replaceSuffix(Index index, const std::vector<WalEntry>& batch) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->replaceSuffixLocked(index, batch);
+}
+
+Status SegmentedWal::prepareCompact(Index last_index) {
+    return impl_->prepareCompact(last_index);
 }
 
 Status SegmentedWal::compact(Index last_index) {

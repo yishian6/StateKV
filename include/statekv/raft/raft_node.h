@@ -25,6 +25,11 @@ struct RaftMember {
 };
 
 struct RaftNodeOptions {
+    /// 默认启用扩展构建已验证的组合。Baseline 保留逐条写、日志读和同步快照。
+    enum class Profile { Default, Baseline };
+    RaftNodeOptions() : RaftNodeOptions(Profile::Default) {}
+    explicit RaftNodeOptions(Profile profile);
+
     std::string data_dir;
     std::string cluster_id;
     bool fresh = false;
@@ -35,15 +40,15 @@ struct RaftNodeOptions {
     std::chrono::milliseconds request_timeout{1500};
     // 主节点合并当前排队命令，启用 NuRaft 单锁模式。
     bool group_commit = false;
-    /// 后台校验和发布自动快照。默认仍在应用线程完成。
+    /// 后台校验和发布自动快照。创建检查点仍由应用线程完成。
     bool async_snapshot = false;
     /// 快照覆盖的日志中保留最后一段，落后较少的副本仍可直接追赶。
     static constexpr std::int32_t kReservedLogItems = 5000;
     /// 触发间隔必须大于保留窗口，使首次快照就能推进回收边界。
     std::int32_t snapshot_distance = 10000;
-    /// 仅在隔离扩展构建中允许跟随者合并纯新增业务日志的同步。
+    /// 允许跟随者合并纯新增业务日志的同步。
     bool follower_batch = false;
-    /// 隔离版的无日志 Get。
+    /// 通过本任期多数派确认与本地应用进度提供无日志 Get。
     bool read_index = false;
     /// 压测对照用，逐条追加也使用 NuRaft 单锁。
     bool single_mutex = false;

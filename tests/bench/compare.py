@@ -23,7 +23,7 @@ class Compare(Cluster):
     mode = "dual"
 
     def start(self, i, initialize=False):
-        args = [self.build / "statekv-server", "--config", self.config, "--node", str(i)]
+        args = [self.build / "statekv-server", "--baseline", "--config", self.config, "--node", str(i)]
         if initialize:
             args.append("--init")
         if self.mode == "group":
@@ -157,7 +157,7 @@ def main():
     clients_list = [8, 32, 32] if profile or apply else [1, 8, 32]
     if smoke:
         clients_list = [3]
-    description = "dual 为默认双锁逐条追加，single 为单锁逐条追加，group 开启组提交。"
+    description = "dual 为基线双锁逐条追加，single 为单锁逐条追加，group 开启组提交。"
     if profile:
         modes = ["control", "trace"]
         header = "单条提案分段计时"
@@ -170,7 +170,7 @@ def main():
 
 {Path("REVISION").read_text().strip()}
 
-单机三进程，共盘回环。{description}
+单机三进程，共盘回环。所有对照组均从 --baseline 启动。{description}
 CPU 为三节点合计，单核 100%。同步速率按完整采样窗计算，统计初始主节点 WAL 段成功 fdatasync。
 换主列为采样期间成为主节点的日志数。发生换主时同步速率不可用于比较。合批占比按采样窗内初始主节点{"应用的业务日志数" if apply else "受理的请求数"}计算，均批大小含单条。诊断插桩有开销。
 

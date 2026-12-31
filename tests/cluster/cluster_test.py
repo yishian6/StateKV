@@ -85,17 +85,19 @@ def drop_reply(cli, config_path, ports, leader, args):
             out, err = client.communicate(timeout=5)
             assert client.returncode == 1 and not out and "request failed" in err, (out, err)
 
-def run(server, cli, directory, group_commit=False):
+def run(server, cli, directory, mode=None):
     ports = free_ports()
     config_path = write_config(directory, ports)
     nodes = {}
+    server_flags = {"--group-commit": ["--baseline", "--group-commit"],
+                    "--baseline": ["--baseline"]}.get(mode, [])
 
     def launch(node, init=False):
         log_path = directory / f"node{node}.log"
         with log_path.open("ab") as log:
             return subprocess.Popen(
-                [server, "--config", str(config_path), "--node", str(node)]
-                + (["--group-commit"] if group_commit else []) + (["--init"] if init else []),
+                [server, *server_flags, "--config", str(config_path), "--node", str(node)]
+                + (["--init"] if init else []),
                 stdout=log,
                 stderr=subprocess.STDOUT,
             )
@@ -175,6 +177,9 @@ def run(server, cli, directory, group_commit=False):
         first_revision = revision(put)
         print(put, flush=True)
 
+        # 两次成功写之间只有一次 Get。ReadIndex 不占用日志索引，基线日志读占一条。
+        probe = invoke(follower, "get", "key")
+        assert status(probe) == "KV_STATUS_OK" and revision(probe) == first_revision, probe
         cas = invoke(
             follower,
             "--client-id", "writer",
@@ -183,7 +188,8 @@ def run(server, cli, directory, group_commit=False):
         )
         assert status(cas) == "KV_STATUS_OK", cas
         confirmed_revision = revision(cas)
-        assert confirmed_revision > first_revision, cas
+        delta = 1 if mode in (None, "--expect-read-index") else 2
+        assert confirmed_revision == first_revision + delta, (put, probe, cas)
         print(cas, flush=True)
 
         retry = invoke(
@@ -346,7 +352,7 @@ def run(server, cli, directory, group_commit=False):
 
 
 if __name__ == "__main__":
-    if sys.argv[3:] not in ([], ["--group-commit"]) or len(sys.argv) < 3:
-        raise SystemExit("usage: cluster_test.py SERVER CLI [--group-commit]")
+    if sys.argv[3:] not in ([], ["--group-commit"], ["--baseline"], ["--expect-read-index"], ["--expect-log-read"]) or len(sys.argv) < 3:
+        raise SystemExit("usage: cluster_test.py SERVER CLI [--group-commit|--baseline|--expect-read-index|--expect-log-read]")
     with tempfile.TemporaryDirectory(prefix="statekv-cluster-") as temp:
-        run(sys.argv[1], sys.argv[2], Path(temp), len(sys.argv) == 4)
+        run(sys.argv[1], sys.argv[2], Path(temp), sys.argv[3] if len(sys.argv) == 4 else None)

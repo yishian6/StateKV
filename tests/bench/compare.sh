@@ -12,9 +12,9 @@ for b in build/release/statekv-* build/release/tests/{bench/*,cluster/*} lib/cou
 done
 mode=${1:-check}
 case "$mode" in
-  check|quick|profile|apply) count=${2-8};;
+  check|quick|put32|profile|apply) count=${2-8};;
   smoke|profile-smoke|apply-smoke) count=${2-2};;
-  *) echo "bash run.sh check|smoke|quick|profile|profile-smoke|apply|apply-smoke [CPU数量]"; exit 2;;
+  *) echo "bash run.sh check|smoke|quick|put32|profile|profile-smoke|apply|apply-smoke [CPU数量]"; exit 2;;
 esac
 (( $# <= 2 )) || exit 2
 [[ $count =~ ^[1-9][0-9]{0,5}$ ]] || { echo "CPU 数量必须为正整数" >&2; exit 2; }
@@ -59,7 +59,13 @@ fi
 out="results/$1-$(date +%Y%m%d-%H%M%S)"
 mkdir -p results
 echo "$out"
-taskset -c "$cpus" nice -n 10 python3 -B tests/bench/compare.py "$out" "$mode" 2>&1 | tee "$out.log"
+if [[ $mode == put32 ]]; then
+  taskset -c "$cpus" nice -n 10 python3 -Bu tests/bench/run.py --put-32 --output "$out" 2>&1 | tee "$out.log"
+  python3 -B tests/bench/report.py "$out"
+  cat "$out/report.md"
+else
+  taskset -c "$cpus" nice -n 10 python3 -B tests/bench/compare.py "$out" "$mode" 2>&1 | tee "$out.log"
+fi
 if [[ "$mode" == profile* ]]; then
   taskset -c "$cpus" nice -n 10 python3 -B tests/bench/write_trace.py "$out" | tee -a "$out.log"
 fi

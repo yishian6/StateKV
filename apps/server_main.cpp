@@ -31,7 +31,7 @@ volatile std::sig_atomic_t stop_requested = 0;
 void handleSignal(int) { stop_requested = 1; }
 
 void printUsage(const char* program) {
-    std::cerr << "usage: " << program << " --config FILE --node ID [--group-commit] [--single-mutex]"
+    std::cerr << "usage: " << program << " [--baseline] --config FILE --node ID [--group-commit] [--single-mutex]"
 #ifdef STATEKV_BATCH_APPLY
               << " [--apply-batch 1|4|8|16] [--follower-batch] [--read-index]"
 #endif
@@ -50,12 +50,15 @@ bool parseInteger(std::string_view token, Integer& value) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    statekv::RaftNodeOptions raft_options;
+    // 先选配置，再解析覆盖项，避免回退开关悄悄覆盖之前指定的参数。
+    using Options = statekv::RaftNodeOptions;
+    const bool baseline = argc > 1 && std::string_view(argv[1]) == "--baseline";
+    Options raft_options(baseline ? Options::Profile::Baseline : Options::Profile::Default);
     bool initialize = false;
     bool checkpoint_only = false;
     std::string config_path;
     std::uint32_t node_id = 0;
-    for (int index = 1; index < argc; ++index) {
+    for (int index = baseline ? 2 : 1; index < argc; ++index) {
         const std::string argument = argv[index];
         if (argument == "--init") {
             initialize = true;

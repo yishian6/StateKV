@@ -221,6 +221,39 @@ protected:
     }
 };
 
+TEST_F(SnapshotStreamTest, StartupKeepsActiveWorkUntilNextInstallAndSkipsUnmarkedCopies) {
+    options.db_path = root.path() + "/live";
+    options.require_existing = true;
+    auto machine = KVStateMachine::open(options);
+    ASSERT_EQ(machine.status(), Status::Ok);
+    SnapshotStore store(root.path(), "local", 2, *machine.value());
+    auto latest = SnapshotStream::sender(store);
+    ASSERT_EQ(latest.status(), Status::Ok);
+    const auto dir = fs::path(root.path()) / "snapshots";
+    const auto active = sender->generation();
+    const auto local = latest.value()->generation();
+    ASSERT_TRUE(fs::create_directory(dir / active / "work"));
+    ASSERT_TRUE(fs::create_directories(dir / "gen-legacy/work"));
+    ASSERT_EQ(store.collectOnStartup(local, active), Status::Ok);
+    SnapshotSource source;
+    source.restoreWork(active, local);
+    source.publish(nuraft::cs_new<nuraft::snapshot>(5, 2, config), std::move(latest).value());
+    ASSERT_EQ(source.collect(store), Status::Ok);
+    EXPECT_TRUE(fs::is_directory(dir / active / "work"));
+
+    ASSERT_EQ(machine.value()->advanceAppliedIndex(6, 2, "next"), Status::Ok);
+    SnapshotTimings timings;
+    auto next = SnapshotStream::publishSender(store, {6, 2, 6, "next", machine.value()->appliedPrefix()}, timings);
+    ASSERT_EQ(next.status(), Status::Ok);
+    const auto replacement = next.value()->generation();
+    ASSERT_TRUE(fs::create_directory(dir / replacement / "work"));
+    source.installed(nuraft::cs_new<nuraft::snapshot>(6, 2, config), std::move(next).value());
+    ASSERT_EQ(source.collect(store), Status::Ok);
+    EXPECT_FALSE(fs::exists(dir / active));
+    EXPECT_TRUE(fs::is_directory(dir / replacement / "work"));
+    EXPECT_TRUE(fs::is_directory(dir / "gen-legacy/work"));
+}
+
 TEST_F(SnapshotStreamTest, ConcurrentPublicationKeepsOldPeerContext) {
     options.db_path = root.path() + "/live";
     options.require_existing = true;

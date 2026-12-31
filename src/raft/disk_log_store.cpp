@@ -7,6 +7,7 @@
 #include "disk_log_store.h"
 #include "group_proposal.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <chrono>
 #include <cstdio>
@@ -99,18 +100,38 @@ nuraft::ulong DiskLogStore::append(nuraft::ptr<nuraft::log_entry>& entry) {
 }
 
 #ifdef STATEKV_BATCH_APPLY
+DiskLogStore::FollowerStats DiskLogStore::followerStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return follower_stats_;
+}
+
 bool DiskLogStore::append_follower_batch(nuraft::ulong first,
         const std::vector<nuraft::ptr<nuraft::log_entry>>& entries) {
-    if (!follower_batch_ || entries.size() < 2 || entries.size() > SegmentedWal::kGroupEntries ||
-        entries.size() > kLast - first) return false;
+    if (!follower_batch_ || entries.size() < 2) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto& stats = follower_stats_;
+    stats.max_entries = std::max(stats.max_entries, entries.size());
+    if (entries.size() > SegmentedWal::kGroupEntries) {
+        ++stats.over_count;
+        return false;
+    }
+    if (first != next_slot() || entries.size() > kLast - first) {
+        ++stats.discontinuous;
+        return false;
+    }
     std::size_t remaining = SegmentedWal::kGroupBytes;
     for (const auto& entry : entries) {
         if (!entry || !entry->get_term() || entry->get_val_type() != nuraft::app_log ||
-            entry->is_buf_null() || entry->get_buf().size() > remaining) return false;
+            entry->is_buf_null()) {
+            ++stats.invalid;
+            return false;
+        }
+        if (entry->get_buf().size() > remaining) {
+            ++stats.over_bytes;
+            return false;
+        }
         remaining -= entry->get_buf().size();
     }
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (first != next_slot()) return false;
     std::vector<WalEntry> batch;
     batch.reserve(entries.size());
     for (const auto& entry : entries) batch.push_back(encode(entry));
@@ -118,6 +139,8 @@ bool DiskLogStore::append_follower_batch(nuraft::ulong first,
     // 进入 WAL 后可能已有部分段落盘，失败必须停服，不能回退重写。
     const auto written = wal_->appendBatch(batch);
     require(written.status() == Status::Ok && written.value() == first);
+    ++stats.batches;
+    stats.records += entries.size();
 #ifdef STATEKV_TEST_SMALL_SEGMENTS
     std::fprintf(stderr, "follower_batch first=%llu count=%zu\n",
                  static_cast<unsigned long long>(first), batch.size());

@@ -25,6 +25,27 @@ auto entry(unsigned term) {
     return nuraft::cs_new<nuraft::log_entry>(term, data);
 }
 
+TEST(DiskLogStore, BoundaryMatchesNuRaftBinaryStringsAndRejectsInvalidFraming) {
+    using namespace statekv;
+    SnapshotBoundary boundary{};
+    auto expected = boundary.prefix;
+    for (const auto& bytes : {std::string(), std::string("a\0b", 3), std::string(320, 'x')}) {
+        auto buf = nuraft::buffer::alloc(4 + bytes.size());
+        nuraft::buffer_serializer(*buf).put_str(bytes);
+        const std::string encoded(reinterpret_cast<const char*>(buf->data_begin()), buf->size());
+        const auto next = boundary.index + 1;
+        for (const auto& bad : {encoded.substr(0, encoded.size() - 1), encoded + "x",
+                                std::string(4, static_cast<char>(0xff))}) {
+            EXPECT_FALSE(advanceBoundary(boundary, next, 1, nuraft::app_log, bad));
+            EXPECT_EQ(boundary.index, next - 1);
+            EXPECT_EQ(boundary.prefix, expected);
+        }
+        ASSERT_TRUE(advanceBoundary(boundary, next, 1, nuraft::app_log, encoded));
+        ASSERT_TRUE(KVStateMachine::extendPrefix(expected, next, 1, false, bytes));
+        EXPECT_EQ(boundary.prefix, expected);
+    }
+}
+
 TEST(DiskLogStore, CompactionRequiresMatchingPrefixAndRestoresBothBoundaries) {
     using namespace statekv;
     test::TempDir root;

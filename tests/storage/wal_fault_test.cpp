@@ -15,7 +15,7 @@
 
 namespace {
 using namespace statekv;
-enum class Operation { Append, Replace, Compact, Install, Pack, Batch, PlainAppend };
+enum class Operation { Append, Replace, Compact, Prepared, Install, Pack, Batch, PlainAppend };
 enum Exit { BeforePublish = 40, Published, Rejected, Finished, Unexpected };
 thread_local int pread_count = 0;
 thread_local int pwrite_count = 0;
@@ -24,6 +24,7 @@ struct SyncGate {
     std::promise<void> entered;
     std::promise<void> release;
 };
+thread_local SyncGate* prepare_gate = nullptr;
 SyncGate* gate = nullptr;  // 仅在写线程创建前设置，join 后清除。
 int remaining = 0;
 bool inject_error = false;
@@ -136,6 +137,12 @@ ssize_t __wrap_write(int fd, const void* p, size_t n) {
     return intercept([&] { return __real_write(fd, p, n); }, ENOSPC);
 }
 int __wrap_fsync(int fd) {
+    if (prepare_gate) {
+        auto* current = prepare_gate;
+        prepare_gate = nullptr;
+        current->entered.set_value();
+        current->release.get_future().wait();
+    }
     return intercept([&] { return __real_fsync(fd); }, EIO, false, fd);
 }
 int __wrap_fdatasync(int fd) {
@@ -167,6 +174,10 @@ Status mutate(SegmentedWal& wal, Operation op) {
         case Operation::Append: return wal.append({1, 1, "7"});
         case Operation::Replace: return wal.writeAt(4, {2, 1, "4"});
         case Operation::Install: return wal.installSnapshotBoundary(9, 3);
+        case Operation::Prepared: {
+            const auto status = wal.prepareCompact(3);
+            return status == Status::Ok ? wal.compact(3) : status;
+        }
         case Operation::Compact: return wal.compact(3);
         case Operation::Pack: return wal.replaceSuffix(4, {{2, 1, "4"}, {2, 1, "5"}});
     }
@@ -181,7 +192,7 @@ void exercise(Operation op, bool error) {
         options.directory = root.path();
         options.cluster_id = "fault-test";
         options.node_id = 1;
-        options.segment_size = 110;
+        options.segment_size = op == Operation::Prepared ? 4096 : 110;
         bool fatal = false;
         options.on_failure = [&] { fatal = true; };
         {
@@ -233,7 +244,7 @@ void exercise(Operation op, bool error) {
         }
         const Index end = op == Operation::Append ? 8 : op == Operation::Replace ? 5 :
                           op == Operation::Pack ? 6 : 7;
-        ASSERT_EQ(wal.startIndex(), changed && op == Operation::Compact ? 4U : 1U);
+        ASSERT_EQ(wal.startIndex(), changed && (op == Operation::Compact || op == Operation::Prepared) ? 4U : 1U);
         if (op == Operation::Batch) {
             ASSERT_TRUE(wal.nextIndex() == 7 || wal.nextIndex() == 9 || wal.nextIndex() == 10);
         } else {
@@ -252,7 +263,7 @@ void exercise(Operation op, bool error) {
 }
 
 TEST(WalFault, PublicationAndFailStop) {
-    for (auto op : {Operation::Append, Operation::Replace, Operation::Compact,
+    for (auto op : {Operation::Append, Operation::Replace, Operation::Compact, Operation::Prepared,
                     Operation::Install, Operation::Pack, Operation::Batch}) {
         SCOPED_TRACE(static_cast<int>(op));
         exercise(op, false);
@@ -262,7 +273,7 @@ TEST(WalFault, PublicationAndFailStop) {
 
 TEST(WalFault, LoseUnsyncedDataAndDirectoryEntries) {
     std::size_t checked = 0;
-    for (auto op : {Operation::Append, Operation::Replace, Operation::Compact,
+    for (auto op : {Operation::Append, Operation::Replace, Operation::Compact, Operation::Prepared,
                     Operation::Install, Operation::Pack, Operation::Batch,
                     Operation::PlainAppend}) {
         SCOPED_TRACE(static_cast<int>(op));
@@ -271,7 +282,7 @@ TEST(WalFault, LoseUnsyncedDataAndDirectoryEntries) {
         options.directory = live.path();
         options.cluster_id = "power";
         options.node_id = 1;
-        options.segment_size = op == Operation::PlainAppend ? 4096 : 110;
+        options.segment_size = (op == Operation::PlainAppend || op == Operation::Prepared) ? 4096 : 110;
         auto opened = SegmentedWal::open(options);
         ASSERT_EQ(opened.status(), Status::Ok);
         for (int i = 1; i <= 6; ++i) {
@@ -311,7 +322,7 @@ TEST(WalFault, LoseUnsyncedDataAndDirectoryEntries) {
             }
             const Index end = append ? 8 : op == Operation::Replace ? 5 :
                               op == Operation::Pack ? 6 : 7;
-            ASSERT_EQ(wal.startIndex(), changed && op == Operation::Compact ? 4U : 1U);
+            ASSERT_EQ(wal.startIndex(), changed && (op == Operation::Compact || op == Operation::Prepared) ? 4U : 1U);
             if (op == Operation::Batch) {
                 if (!cut.append_synced) ASSERT_EQ(wal.nextIndex(), 7U);
                 else ASSERT_TRUE(wal.nextIndex() == 9 || wal.nextIndex() == 10);
@@ -431,4 +442,99 @@ TEST(WalFault, CompactionReadsContiguousBlocks) {
     EXPECT_LE(pread_count, 24);
     EXPECT_EQ(wal.startIndex(), 10001U);
     EXPECT_EQ(wal.nextIndex(), 15001U);
+}
+
+TEST(WalFault, PreparedCutoverOnlyCopiesConcurrentTail) {
+    using namespace statekv;
+    test::TempDir root;
+    SegmentedWal::Options options;
+    options.directory = root.path();
+    options.cluster_id = "prepare";
+    options.node_id = 1;
+    {
+        auto opened = SegmentedWal::open(options);
+        ASSERT_EQ(opened.status(), Status::Ok);
+        auto& wal = *opened.value();
+        ASSERT_EQ(wal.replaceSuffix(1, std::vector<WalEntry>(5010, {1, 1, std::string(320, 'x')})),
+                  Status::Ok);
+        ASSERT_EQ(wal.prepareCompact(10), Status::Ok);
+        ASSERT_EQ(wal.startIndex(), 1U);
+        ASSERT_EQ(wal.append({2, 1, "tail"}), Status::Ok);
+        pread_count = pwrite_count = 0;
+        ASSERT_EQ(wal.compact(10), Status::Ok);
+        EXPECT_EQ(pread_count, 1);
+        EXPECT_EQ(pwrite_count, 1);
+    }
+    auto reopened = SegmentedWal::open(options);
+    ASSERT_EQ(reopened.status(), Status::Ok);
+    EXPECT_EQ(reopened.value()->startIndex(), 11U);
+    EXPECT_EQ(reopened.value()->entryAt(5010).value().payload, std::string(320, 'x'));
+    EXPECT_EQ(reopened.value()->entryAt(5011).value().payload, "tail");
+}
+
+TEST(WalFault, BackgroundSegmentSyncDoesNotBlockAppend) {
+    using namespace statekv;
+    using namespace std::chrono_literals;
+    test::TempDir root;
+    SegmentedWal::Options options;
+    options.directory = root.path();
+    options.cluster_id = "concurrent";
+    options.node_id = 1;
+    auto opened = SegmentedWal::open(options);
+    ASSERT_EQ(opened.status(), Status::Ok);
+    auto& wal = *opened.value();
+    ASSERT_EQ(wal.appendBatch({{1, 1, "first"}, {1, 1, "second"}}).status(), Status::Ok);
+    SyncGate barrier;
+    auto entered = barrier.entered.get_future();
+    auto stage = std::async(std::launch::async, [&] {
+        prepare_gate = &barrier;
+        return wal.prepareCompact(1);
+    });
+    EXPECT_EQ(entered.wait_for(5s), std::future_status::ready);
+    auto append = std::async(std::launch::async, [&] { return wal.append({2, 1, "third"}); });
+    EXPECT_EQ(append.wait_for(2s), std::future_status::ready);
+    barrier.release.set_value();
+    ASSERT_EQ(append.get(), Status::Ok);
+    ASSERT_EQ(stage.get(), Status::Ok);
+    EXPECT_EQ(wal.startIndex(), 1U);
+    ASSERT_EQ(wal.compact(1), Status::Ok);
+    EXPECT_EQ(wal.entryAt(3).value().payload, "third");
+}
+
+TEST(WalFault, PreparedCutoverKeepsAcknowledgedTailAcrossPowerCuts) {
+    using namespace statekv;
+    test::TempDir live;
+    SegmentedWal::Options options;
+    options.directory = live.path();
+    options.cluster_id = "prepared-tail";
+    options.node_id = 1;
+    auto opened = SegmentedWal::open(options);
+    ASSERT_EQ(opened.status(), Status::Ok);
+    auto& wal = *opened.value();
+    ASSERT_EQ(wal.appendBatch({{1, 1, "base"}, {1, 1, "kept"}}).status(), Status::Ok);
+    PowerModel disk(live.path());
+    {
+        Observe trace(disk);
+        ASSERT_EQ(wal.prepareCompact(1), Status::Ok);
+        ASSERT_EQ(wal.append({2, 1, "ack"}), Status::Ok);
+        ASSERT_EQ(wal.compact(1), Status::Ok);
+    }
+    ASSERT_FALSE(disk.cuts.empty());
+    EXPECT_TRUE(disk.cuts.back().manifest_synced);
+    for (const auto& cut : disk.cuts) {
+        if (!cut.append_synced) continue;
+        test::TempDir restored;
+        for (const auto& file : cut.image) {
+            std::ofstream out(fs::path(restored.path()) / file.first, std::ios::binary);
+            out << file.second;
+            out.close();
+            ASSERT_TRUE(out.good());
+        }
+        options.directory = restored.path();
+        auto reboot = SegmentedWal::open(options);
+        ASSERT_EQ(reboot.status(), Status::Ok);
+        EXPECT_EQ(reboot.value()->startIndex(), cut.manifest_synced ? 2U : 1U);
+        EXPECT_EQ(reboot.value()->entryAt(2).value().payload, "kept");
+        EXPECT_EQ(reboot.value()->entryAt(3).value().payload, "ack");
+    }
 }

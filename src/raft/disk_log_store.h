@@ -33,13 +33,22 @@ public:
                           PrepareInstall prepare_install = {}, PrepareCompaction prepare_compaction = {},
                           bool follower_batch = false);
 #ifdef STATEKV_BATCH_APPLY
+    // 只统计 NuRaft 交给合批接口的请求，单条、回滚和重叠请求通常不经过这里。
+    struct FollowerStats {
+        std::uint64_t batches = 0, records = 0;
+        std::size_t max_entries = 0;
+        std::uint64_t over_count = 0, over_bytes = 0, invalid = 0, discontinuous = 0;
+    };
+    FollowerStats followerStats() const;
     /// 仅对整批新增的业务日志共享同步。false 表示未写入，可逐条处理。
     bool append_follower_batch(nuraft::ulong first,
         const std::vector<nuraft::ptr<nuraft::log_entry>>& entries) override;
 #endif
 
-    /// 后台仅核验已经提交的不可变前缀，单次分块读取由 WAL 内部锁保护。
+    /// 后台核验已提交前缀，预写保留段。正式切换仍在 compact_async 内串行执行。
     const SegmentedWal& committedLog() const { return *wal_; }
+
+    Status prepareCompact(Index through) { return wal_->prepareCompact(through); }
 
     nuraft::ulong next_slot() const override;
     nuraft::ulong start_index() const override;
@@ -66,6 +75,9 @@ private:
     WalEntry encode(const nuraft::ptr<nuraft::log_entry>& entry) const;
     nuraft::ptr<nuraft::log_entry> read(Index index) const;
     const bool follower_batch_;
+#ifdef STATEKV_BATCH_APPLY
+    FollowerStats follower_stats_;
+#endif
     mutable std::mutex mutex_;
     std::unique_ptr<SegmentedWal> wal_;
 };

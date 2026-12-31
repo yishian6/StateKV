@@ -12,7 +12,7 @@ import sys
 import time
 from pathlib import Path
 
-from provenance import check_build, check_round, complete, fingerprint, stable_rounds
+from provenance import check_build, check_round, complete, fingerprint, round_plan, stable_rounds, write_source_diff
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'cluster'))
 from cluster_test import free_ports, wait_tcp, write_config
@@ -32,6 +32,30 @@ def save(path, obj):
 
 def read_json(path):
     return json.loads(path.read_text())
+
+
+def host_wait_counters(proc=Path("/proc")):
+    # CPU ticks follow the driver's affinity. PSI covers the whole host.
+    allowed = {f"cpu{i}" for i in os.sched_getaffinity(0)}
+    ticks = {}
+    try:
+        for row in (proc/"stat").read_text().splitlines():
+            name, *values = row.split()
+            if name in allowed:
+                ticks[name] = list(map(int, values[:8]))
+    except OSError:
+        pass
+    pressure = {}
+    for kind in ("cpu", "io", "memory"):
+        try:
+            lines = (proc/"pressure"/kind).read_text().splitlines()
+        except OSError:
+            continue  # PSI is optional on older kernels.
+        for row in lines:
+            match = re.search(r"^(some|full) .*total=(\d+)", row)
+            if match:
+                pressure[f"{kind}_{match[1]}"] = int(match[2])
+    return dict(cpu_ticks=ticks, pressure_us=pressure)
 
 
 class Cluster:
@@ -181,7 +205,7 @@ class Cluster:
     def sample(self, writer, stamp, proc):
         with (self.root / "host.jsonl").open("a") as host:
             disk = Path("/sys/class/block") / self.device / "stat"
-            print(json.dumps(dict(us=stamp, run=self.log.stem,
+            print(json.dumps(dict(us=stamp, run=self.log.stem, **host_wait_counters(),
                 disk=disk.read_text().split() if disk.exists() else [],
                 loopback=next(x.split(":")[1].split() for x in Path("/proc/net/dev").read_text().splitlines()
                               if x.strip().startswith("lo:")))), file=host)
@@ -292,10 +316,9 @@ class Cluster:
                     proc.kill()
         self.catch_up()
         self.stop()
-        if fault:
-            with (out/"replicas.txt").open("w") as log:
-                subprocess.run([self.build/"tests/cluster/statekv-compare-replicas",
-                    *(self.live/f"n{i}" for i in (1,2,3))], check=True, stdout=log)
+        with (out/"replicas.txt").open("w") as log:
+            subprocess.run([self.build/"tests/cluster/statekv-compare-replicas",
+                *(self.live/f"n{i}" for i in (1,2,3))], check=True, stdout=log)
         summary = read_json(out/"summary.json")
         if not summary["completed_ok"]:
             raise RuntimeError("empty run")
@@ -311,25 +334,35 @@ def main():
     p.add_argument("--build", type=Path, default=Path("build/release"))
     p.add_argument("--resume-prefill", type=Path)
     p.add_argument("--continue-matrix", action="store_true")
-    p.add_argument("--smoke", action="store_true")
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument("--smoke", action="store_true")
+    modes.add_argument("--put-32", action="store_true", help="two steady Put-32 rounds only")
     opts = p.parse_args()
     root = opts.output.resolve()
     if not opts.continue_matrix:
         root.mkdir(parents=True)
-    elif opts.resume_prefill or opts.smoke or read_json(root/"environment.json")["smoke"]:
-        raise RuntimeError("requires existing formal baseline")
+    else:
+        previous = read_json(root/"environment.json")
+        if opts.resume_prefill or opts.smoke or previous["smoke"]:
+            raise RuntimeError("requires existing formal baseline")
+        if previous.get("put32", False) != opts.put_32:
+            p.error("resume with the original benchmark mode")
     build = opts.build.resolve()
     if not opts.continue_matrix:
-        save(root/"environment.json", dict(sha256=fingerprint(build), commit=info(["git","rev-parse","HEAD"]).strip(),
+        packaged = Path("REVISION").is_file() and Path("SHA256SUMS").is_file()
+        commit = Path("REVISION").read_text().splitlines()[0] if packaged else info(["git","rev-parse","HEAD"]).strip()
+        save(root/"environment.json", dict(sha256=fingerprint(build), commit=commit, put32=opts.put_32, verify_replicas=True,
+            affinity=sorted(os.sched_getaffinity(0)), nice=os.nice(0),
             kernel=platform.release(), cpu=info(["lscpu"]), memory=Path("/proc/meminfo").read_text(),
             device=info(["lsblk","-do","NAME,ROTA,MODEL"]), fs=info(["findmnt","-no","SOURCE,FSTYPE","-T",root]),
             ticks=os.sysconf("SC_CLK_TCK"), topology="loopback shared disk", smoke=opts.smoke))
         shutil.copy(build/"CMakeCache.txt",root)
-        (root/"working.diff").write_text(info(["git","diff","HEAD"]))
-        for path in info(["git","ls-files","--others","--exclude-standard","apps","tests"]).splitlines():
-            target = root/"sources"/path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy(path,target)
+        if packaged:
+            shutil.copy("SHA256SUMS", root)
+            if Path("working-tree.patch").exists():
+                shutil.copy("working-tree.patch", root/"working.diff")
+        else:
+            write_source_diff(root/"working.diff")
     cluster = Cluster(build, root, opts.smoke, opts.continue_matrix)
     try:
         if not opts.continue_matrix:
@@ -338,14 +371,8 @@ def main():
             shutil.copy(__file__, root/"resumed-run.py")
             subprocess.run([build/"tests/cluster/statekv-compare-replicas",
                             *(cluster.base/f"n{i}" for i in (1,2,3))], check=True)
-        matrix = [(op,n) for n in (1,8,32) for op in ("put","get")] + [("mixed",32)]
-        if opts.smoke:
-            matrix = [("mixed",8)]
-        for r in range(1, 2 if opts.smoke else 4):
-            for op,n in matrix:
-                cluster.run(f"{op}-{n}-{r}",op,n)
-        for r in range(1, 2 if opts.smoke else 6):
-            cluster.run(f"fault-1-{r}", "fault", 1)
+        for name, workload, clients in round_plan(opts.smoke, opts.put_32):
+            cluster.run(name, workload, clients)
     finally:
         cluster.stop()
 

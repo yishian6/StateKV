@@ -24,10 +24,10 @@ def start(i, wait=True, init=False):
     batch_fault_mode = scenario.startswith(("batch_", "group_"))
     with (root / f"{i}.log").open("ab") as log:
         nodes[i] = subprocess.Popen(
-            [server, "--config", config, "--node", str(i)] + (["--init"] if init else [])
+            [server, "--baseline", "--config", config, "--node", str(i)] + (["--init"] if init else [])
             + (["--async-snapshot"] if async_snapshot else [])
             + (["--apply-batch", apply_batch] if apply_batch else [])
-            + (["--follower-batch"] if scenario.startswith("group_follower") else [])
+            + (["--follower-batch"] if scenario.startswith("group_follower") or scenario == "follower_catchup" else [])
             + (["--read-index"] if scenario == "read_index_rpc" else []),
             stdout=log, stderr=log,
             env=dict(os.environ, SKV_FAULT="batch" if batch_fault_mode else scenario,
@@ -134,6 +134,29 @@ def followers(primary):
     elected = leader()
     for key, rev in writes.items():
         verify(elected, key, rev)
+
+
+def follower_catchup(primary):
+    # Force more than one full replication batch without crossing the snapshot boundary.
+    peer = next(i for i in nodes if i != primary)
+    kill(peer)
+    for n in range(70):
+        key = f"catchup-{n}"
+        last = revision(ok(primary, *put(key)))
+    start(peer)
+    await_record(peer, key)
+    child = nodes.pop(peer)
+    child.terminate()
+    assert child.wait(timeout=10) == 0
+    log = (root / f"{peer}.log").read_text()
+    stats = re.findall(r"raft_follower node=\d+ batches=(\d+) records=(\d+) max_entries=(\d+) over_count=(\d+)", log)
+    assert stats, log[-1500:]
+    batches, records, largest, over = map(int, stats[-1])
+    assert batches >= 3 and records >= 70 and largest == 32 and over == 0, stats
+    assert "raft_install " not in log
+    kill(primary)
+    start(peer)
+    verify(leader(), key, last)
 
 
 def conflict(primary):
@@ -369,6 +392,18 @@ def snapshot_recovery(primary):
     assert list(directory.glob("snapshots/gen-*/work/CURRENT"))
     assert not contains(lagging, "snapshot-key")
     kill(lagging)
+    if scenario == "snapshot_async_install":
+        # Force a second remote installation. Only the new working database may survive.
+        old_work, = directory.glob("snapshots/gen-*/work")
+        advance(elected, 50)
+        await_compaction(elected, 44, minimum=True)
+        ok(elected, *put("second-suffix"))
+        start(lagging)
+        await_record(lagging, "second-suffix")
+        assert not old_work.exists(), old_work
+        active, = directory.glob("snapshots/gen-*/work/CURRENT")
+        assert active.is_file()
+        kill(lagging)
     start(lagging)
     wait_tcp(ports[lagging - 1], nodes, 30)
     # Leave only the recovered follower up-to-date after the next leader fails.
@@ -383,11 +418,12 @@ def snapshot_recovery(primary):
     verify(elected, "snapshot-key", expected)
     verify(elected, "suffix", suffix)
     # The installed working DB must survive the next ordinary snapshot and restart.
-    advance(elected, 39)
+    target = 60 if scenario == "snapshot_async_install" else 36
+    advance(elected, target + 3)
     deadline = time.monotonic() + 15
-    while wal_base(elected) < 32 and time.monotonic() < deadline:
+    while wal_base(elected) < target - 4 and time.monotonic() < deadline:
         time.sleep(0.03)
-    assert wal_base(elected) >= 32
+    assert wal_base(elected) >= target - 4
     assert list(directory.glob("snapshots/gen-*/work/CURRENT"))
     kill(elected)
     start(elected)
@@ -944,6 +980,8 @@ def run():
     base = revision(ok(primary, *put("base")))
     for i in nodes:
         await_record(i, "base")
+    if scenario == "follower_catchup":
+        return follower_catchup(primary)
     if scenario == "read_index":
         return read_index(primary, base)
     if scenario == "read_index_rpc":
