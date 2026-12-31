@@ -13,11 +13,7 @@ using Result = StatusOr<SnapshotBoundary>;
 
 bool encode(const SnapshotBoundary& b, std::string& bytes) {
     v4::WalBoundary record;
-    record.set_index(b.index);
-    record.set_term(b.term);
-    record.set_config_index(b.config_index);
-    record.set_config(b.config);
-    record.set_prefix(b.prefix.data(), b.prefix.size());
+    b.writeTo(record);
     return record.SerializeToString(&bytes);
 }
 

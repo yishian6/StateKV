@@ -12,9 +12,6 @@ struct AppendGroup {
     Term term;
     Index first = 0;
     std::vector<WalEntry> entries{};
-#ifdef STATEKV_TEST_SMALL_SEGMENTS
-    unsigned syncs = 0;
-#endif
     bool durable = false;
 };
 inline thread_local AppendGroup* activeGroup = nullptr;

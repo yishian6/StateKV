@@ -5,7 +5,7 @@
 
 #include "../common/write_trace.h"
 #include "disk_log_store.h"
-#include "group_proposal.h"
+#include "execution_hooks.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -141,10 +141,7 @@ bool DiskLogStore::append_follower_batch(nuraft::ulong first,
     require(written.status() == Status::Ok && written.value() == first);
     ++stats.batches;
     stats.records += entries.size();
-#ifdef STATEKV_TEST_SMALL_SEGMENTS
-    std::fprintf(stderr, "follower_batch first=%llu count=%zu\n",
-                 static_cast<unsigned long long>(first), batch.size());
-#endif
+    hooks::followerAppend(first, batch.size());
     return true;
 }
 #endif

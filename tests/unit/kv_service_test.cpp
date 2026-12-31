@@ -7,62 +7,30 @@
 
 #include <atomic>
 #include <cstdint>
-#include <functional>
 #include <memory>
-#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "command.pb.h"
 #include "statekv/kv/state_machine.h"
 #include "statekv/service/kv_service.h"
 #include "support/blocking_gate.h"
+#include "support/kv.h"
 #include "support/temp_dir.h"
 
 namespace {
 
 using statekv::ApplyResult;
 using statekv::KVService;
-using statekv::KVStateMachine;
 using statekv::ServiceOptions;
 using statekv::Status;
 using statekv::SubmitOutcome;
 using statekv::test::BlockingGate;
+using statekv::test::Encode;
+using statekv::test::MakeCommand;
+using statekv::test::Open;
 using statekv::test::TempDir;
 using statekv::v4::Command;
-
-std::string Encode(const Command& command) {
-    std::string bytes;
-    if (!command.SerializeToString(&bytes)) {
-        throw std::runtime_error("serialize command failed");
-    }
-    return bytes;
-}
-
-Command MakeCommand(Command::Op op, std::string key = {}, std::string value = {},
-                    std::string client_id = {}, std::uint64_t request_id = 0) {
-    Command command;
-    command.set_format_version(1);
-    command.set_op(op);
-    command.set_key(std::move(key));
-    command.set_value(std::move(value));
-    command.set_client_id(std::move(client_id));
-    command.set_request_id(request_id);
-    return command;
-}
-
-std::unique_ptr<KVStateMachine> Open(const std::string& path,
-                                     std::function<Status()> before_batch_write = {}) {
-    KVStateMachine::Options options;
-    options.db_path = path;
-    options.before_batch_write = std::move(before_batch_write);
-    auto opened = KVStateMachine::open(std::move(options));
-    if (opened.status() != Status::Ok) {
-        throw std::runtime_error("open state machine failed");
-    }
-    return std::move(opened).value();
-}
 
 TEST(KvServiceTest, StopDrainsQueueAndCompletesEveryRequestOnce) {
     TempDir dir;
@@ -99,7 +67,7 @@ TEST(KvServiceTest, StopDrainsQueueAndCompletesEveryRequestOnce) {
 TEST(KvServiceTest, RejectsWhenQueueIsFullAndRecoversAfterStop) {
     TempDir dir;
     auto gate = std::make_shared<BlockingGate>();
-    auto machine = Open(dir.path(), [gate] { return gate->beforeWrite(); });
+    auto machine = Open(dir.path(), 1024, [gate] { return gate->beforeWrite(); });
     KVService service(*machine, ServiceOptions{1, 1U << 20});
 
     std::vector<ApplyResult> results(2);
@@ -150,7 +118,7 @@ TEST(KvServiceTest, FailedApplyStopsQueueBeforeCompletingCaller) {
     TempDir dir;
     BlockingGate gate;
     int writes = 0;
-    auto machine = Open(dir.path(), [&] {
+    auto machine = Open(dir.path(), 1024, [&] {
         ++writes;
         gate.beforeWrite();
         return writes == 1 ? Status::Unavailable : Status::Ok;

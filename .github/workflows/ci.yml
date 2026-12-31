@@ -10,28 +10,24 @@ permissions:
   contents: read
 
 jobs:
-  nuraft:
+  core:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with:
-          repository: eBay/NuRaft
-          ref: 0563f31059cae5b45d2cb57576916984d9513630 # v3.0.0
-          path: third_party/NuRaft-3.0.0
-          persist-credentials: false
-      - name: Build and verify NuRaft extensions
+      - uses: ./.github/actions/core-deps
+      - name: Configure core and verify NuRaft extensions
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build patch libboost-system-dev libssl-dev zlib1g-dev
-          bash patches/build_apply.sh
-          prefix=third_party/install/nuraft-apply
+          cmake --preset core
+          prefix=$(cat build/core/nuraft-prefix.txt)
           cmp patches/commit_batch.hxx "$prefix/include/libnuraft/commit_batch.hxx"
           cmp patches/follower_batch.hxx "$prefix/include/libnuraft/follower_batch.hxx"
           nm -C --defined-only "$prefix/lib/libnuraft.a" > build/symbols.txt
           grep -F 'nuraft::raft_server::start_read_index(' build/symbols.txt
+      - run: cmake --build --preset core
+      - run: ctest --preset core
 
   test:
+    needs: core
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -39,30 +35,21 @@ jobs:
         preset: [debug-asan, debug-tsan]
     steps:
       - uses: actions/checkout@v4
-      - name: Install build tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build
+      - uses: ./.github/actions/core-deps
       - name: Verify local documents are excluded
         run: test -z "$(git ls-files -- docs/ doc/)"
-      - run: cmake --preset ${{ matrix.preset }} -DSTATEKV_BUILD_V4=OFF
-      # M0/V4 测试依赖本地第三方库前缀，依赖引导脚本入库后再恢复 ctest。
-      - run: cmake --build --preset ${{ matrix.preset }} --parallel 2
+      - run: cmake --preset ${{ matrix.preset }} -DSTATEKV_BUILD_RPC=OFF
+      - run: cmake --build --preset ${{ matrix.preset }}
+      - run: ctest --preset ${{ matrix.preset }} --no-tests=error
 
   release:
     if: github.ref_type == 'tag'
-    needs: [test, nuraft]
+    needs: [test, core]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - name: Install build tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build
-      - run: cmake --preset release -DSTATEKV_BUILD_V4=OFF
-      - run: cmake --build --preset release --parallel 2
       - name: Publish verified source archive
         env:
           GH_TOKEN: ${{ github.token }}

@@ -1,4 +1,5 @@
 """Exercise real three-process recovery. Keep failed runs for inspection."""
+import argparse
 import os
 import re
 import shutil
@@ -7,34 +8,62 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 from cluster_test import drop_reply, free_ports, wait_tcp, write_config
 
-server, cli, scenario = sys.argv[1:4]
-async_snapshot = "--async-snapshot" in sys.argv or scenario in ("snapshot_worker", "snapshot_async_install")
-apply_batch = sys.argv[-1] if sys.argv[-2] == "--apply-batch" else None
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("server")
+parser.add_argument("cli")
+parser.add_argument("scenario")
+parser.add_argument("compare_replicas", nargs="?")
+parser.add_argument("--async-snapshot", action="store_true")
+parser.add_argument("--apply-batch", choices=("1", "4", "8", "16"))
+options = parser.parse_args()
+scenario = options.scenario
+cli = options.cli
+if scenario == "snapshot_restart_history" and not options.compare_replicas:
+    parser.error("snapshot_restart_history requires compare_replicas")
+
 root = Path(tempfile.mkdtemp(prefix="skv-" + scenario + "-"))
 ports = free_ports()
 config = write_config(root, ports)
 nodes = {}
 
 
+# 同一场景的所有节点和重启过程共用启动参数，只有节点编号和初始化标志变化。
+server_args = [options.server, "--baseline", "--config", config]
+if options.async_snapshot or scenario in ("snapshot_worker", "snapshot_async_install"):
+    server_args.append("--async-snapshot")
+if options.apply_batch:
+    server_args.extend(["--apply-batch", options.apply_batch])
+if scenario.startswith("group_follower") or scenario == "follower_catchup":
+    server_args.append("--follower-batch")
+if scenario == "read_index_rpc":
+    server_args.append("--read-index")
+
+batch_fault = scenario.startswith(("batch_", "group_"))
+fault_env = dict(os.environ, SKV_FAULT="batch" if batch_fault else scenario,
+                 SKV_BATCH_FAULT=scenario if batch_fault or scenario == "single_slow" else "")
+
+
 def start(i, wait=True, init=False):
-    batch_fault_mode = scenario.startswith(("batch_", "group_"))
+    args = [*server_args, "--node", str(i)]
+    if init:
+        args.append("--init")
     with (root / f"{i}.log").open("ab") as log:
-        nodes[i] = subprocess.Popen(
-            [server, "--baseline", "--config", config, "--node", str(i)] + (["--init"] if init else [])
-            + (["--async-snapshot"] if async_snapshot else [])
-            + (["--apply-batch", apply_batch] if apply_batch else [])
-            + (["--follower-batch"] if scenario.startswith("group_follower") or scenario == "follower_catchup" else [])
-            + (["--read-index"] if scenario == "read_index_rpc" else []),
-            stdout=log, stderr=log,
-            env=dict(os.environ, SKV_FAULT="batch" if batch_fault_mode else scenario,
-                     SKV_BATCH_FAULT=scenario if batch_fault_mode or scenario == "single_slow" else "",
-                     SKV_TRIGGER=str(root / str(i))))
+        nodes[i] = subprocess.Popen(args, stdout=log, stderr=log,
+                                    env=dict(fault_env, SKV_TRIGGER=str(root / str(i))))
     if wait:
         wait_tcp(ports[i + 2], nodes, 20)
+
+
+def start_ready(i):
+    # 先等 Raft 端口，再等客户端入口。部分恢复场景必须在第二步之前注入故障。
+    start(i)
+    wait_tcp(ports[i - 1], nodes, 30)
 
 
 def kill(i):
@@ -48,17 +77,48 @@ def call(i, *args):
                           capture_output=True, text=True, timeout=10)
 
 
+def wait_until(predicate, reason, *, timeout=3, interval=0.005):
+    deadline = time.monotonic() + timeout
+    while True:
+        result = predicate()
+        if result:
+            return result
+        if time.monotonic() >= deadline:
+            states = {i: child.poll() for i, child in nodes.items()}
+            tails = []
+            for i in nodes:
+                path = root / f"{i}.log"
+                if path.exists():
+                    tails.append(f"node {i}\n{path.read_text(errors='replace')[-1000:]}")
+            raise TimeoutError(f"{scenario} ({timeout}s) {reason}, exit codes={states}\n"
+                               + "\n".join(tails))
+        time.sleep(interval)
+
+
+def wait_log(node, pattern, *, forbidden=None):
+    path = root / f"{node}.log"
+
+    def matched():
+        text = path.read_text()
+        assert nodes[node].poll() is None, text[-1000:]
+        if forbidden:
+            assert forbidden not in text, text[-1000:]
+        return text if re.search(pattern, text) else None
+
+    return wait_until(matched, f"node {node} missing {pattern!r}", timeout=5, interval=0.01)
+
+
 def leader():
     for i in nodes:
         wait_tcp(ports[i - 1], nodes, 30)
-    deadline = time.monotonic() + 20
-    while time.monotonic() < deadline:
+
+    def probe():
         for i in nodes:
             output = call(i, "get", "probe").stdout
             if output.startswith(("KV_STATUS_NOT_FOUND", "KV_STATUS_OK")):
                 return i
-        time.sleep(0.05)
-    raise RuntimeError("no leader")
+
+    return wait_until(probe, "no leader", timeout=20, interval=0.05)
 
 
 def ok(i, *args):
@@ -77,9 +137,13 @@ def revision(output):
     return int(re.search(r"revision=(\d+)", output).group(1))
 
 
-def verify(i, key, expected):
+def check_value(i, key, expected):
     read = ok(i, "get", key)
     assert f'value="{put(key)[-1]}"' in read and revision(read) == expected, read
+
+
+def verify(i, key, expected):
+    check_value(i, key, expected)
     assert revision(ok(i, *put(key))) == expected
 
 
@@ -99,15 +163,13 @@ def contains(i, key):
 
 
 def await_record(i, key):
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
+    def recorded():
         try:
-            if contains(i, key):
-                return
+            return contains(i, key)
         except FileNotFoundError:
-            pass  # old generation retired between manifest and segment reads
-        time.sleep(0.03)
-    raise RuntimeError(f"node {i} missing {key}")
+            return False  # 读完清单后旧段可能刚好被回收。
+
+    wait_until(recorded, f"node {i} missing {key}", timeout=10, interval=0.03)
 
 
 def followers(primary):
@@ -125,8 +187,7 @@ def followers(primary):
         for j in range(3):
             key = f"offline-{i}-{j}"
             writes[key] = revision(ok(primary, *put(key)))
-        start(i)
-        wait_tcp(ports[i - 1], nodes, 30)
+        start_ready(i)
         await_record(i, key)
         assert active.stat().st_size == boundary
         assert len(segments(i)) >= 4
@@ -174,15 +235,13 @@ def conflict(primary):
         start(i)
     elected = leader()
     rev = revision(ok(elected, *put("winner")))
-    start(primary)
-    wait_tcp(ports[primary - 1], nodes, 30)
+    start_ready(primary)
     await_record(primary, "winner")
     kill(primary)
     assert not set(old).intersection(segments(primary))
     for key in ("orphan-a", "orphan-b"):
         assert not contains(primary, key)
-    start(primary)
-    wait_tcp(ports[primary - 1], nodes, 30)
+    start_ready(primary)
     kill(elected)
     elected = leader()
     verify(elected, "winner", rev)
@@ -217,8 +276,7 @@ def fault(primary, base):
     rev = revision(ok(elected, *put("pending")))
     if scenario == "state":
         assert committed == rev
-    start(victim)
-    wait_tcp(ports[victim - 1], nodes, 30)
+    start_ready(victim)
     await_record(victim, "pending")
     kill(elected)
     elected = leader()
@@ -232,16 +290,15 @@ def wal_base(i):
 
 
 def await_compaction(i, boundary, *, minimum=False):
-    deadline = time.monotonic() + 15
-    while time.monotonic() < deadline:
+    directory = root / f"n{i}/snapshots"
+
+    def compacted():
         assert nodes[i].poll() is None, f"node {i} exited during compaction"
         base = wal_base(i)
-        if base == boundary or (minimum and base > boundary):
-            directory = root / f"n{i}/snapshots"
-            if (directory / "MANIFEST").is_file() and len(list(directory.glob("gen-*"))) == 1:
-                return
-        time.sleep(0.03)
-    raise RuntimeError(f"node {i} at WAL base {wal_base(i)}, expected {boundary}")
+        reached = base >= boundary if minimum else base == boundary
+        return reached and (directory / "MANIFEST").is_file() and len(list(directory.glob("gen-*"))) == 1
+
+    wait_until(compacted, f"node {i} expected WAL base {boundary}", timeout=15, interval=0.03)
 
 
 def recovery_put(primary, key):
@@ -269,36 +326,29 @@ def advance(primary, target, *, after_restart=False):
 
 def snapshot_worker(primary, base):
     gate = root / f"{primary}.snapshot-block"
-    log = root / f"{primary}.log"
 
-    def wait_frozen(index):
-        deadline = time.monotonic() + 5
-        while f"snapshot_frozen index={index}\n" not in log.read_text():
-            assert nodes[primary].poll() is None and time.monotonic() < deadline, log.read_text()[-1000:]
-            time.sleep(0.01)
+    @contextmanager
+    def frozen(index):
+        gate.touch()
+        try:
+            advance(primary, index)
+            wait_log(primary, f"snapshot_frozen index={index}\n")
+            yield
+        finally:
+            gate.unlink()
 
-    gate.touch()
-    try:
-        advance(primary, 12)
-        wait_frozen(12)
+    with frozen(12):
         later = revision(ok(primary, *put("while-frozen")))
         assert later == 13 and wal_base(primary) == 0
         assert not (root / f"n{primary}/snapshots/MANIFEST").exists()
         verify(primary, "while-frozen", later)
-    finally:
-        gate.unlink()
     await_compaction(primary, 8)
-    gate.touch()
-    try:
-        advance(primary, 24)
-        wait_frozen(24)
+    with frozen(24):
         assert wal_base(primary) == 8
         child = nodes[primary]
         child.terminate()
         time.sleep(0.15)
         assert child.poll() is None
-    finally:
-        gate.unlink()
     assert child.wait(timeout=10) == 0
     nodes.pop(primary)
     assert wal_base(primary) == 20
@@ -332,8 +382,7 @@ def snapshot_boundary(primary):
         assert wal_base(victim) == (20 if scenario == "snapshot_after" else 8)
         if trigger.exists():
             trigger.unlink()
-    start(victim)
-    wait_tcp(ports[victim - 1], nodes, 30)
+    start_ready(victim)
     primary, _ = recovery_put(primary, "resumed")
     await_record(victim, "resumed")
     assert not list((root / f"n{victim}").glob("snapshots/gen-*/work"))
@@ -349,8 +398,7 @@ def snapshot_boundary(primary):
     advance(primary, 40, after_restart=True)
     await_compaction(victim, 32, minimum=True)
     kill(victim)
-    start(victim)
-    wait_tcp(ports[victim - 1], nodes, 30)
+    start_ready(victim)
 
 
 def snapshot_recovery(primary):
@@ -404,8 +452,7 @@ def snapshot_recovery(primary):
         active, = directory.glob("snapshots/gen-*/work/CURRENT")
         assert active.is_file()
         kill(lagging)
-    start(lagging)
-    wait_tcp(ports[lagging - 1], nodes, 30)
+    start_ready(lagging)
     # Leave only the recovered follower up-to-date after the next leader fails.
     other = next(i for i in pair if i != elected)
     kill(other)
@@ -420,10 +467,8 @@ def snapshot_recovery(primary):
     # The installed working DB must survive the next ordinary snapshot and restart.
     target = 60 if scenario == "snapshot_async_install" else 36
     advance(elected, target + 3)
-    deadline = time.monotonic() + 15
-    while wal_base(elected) < target - 4 and time.monotonic() < deadline:
-        time.sleep(0.03)
-    assert wal_base(elected) >= target - 4
+    wait_until(lambda: wal_base(elected) >= target - 4, "installed DB did not compact",
+               timeout=15, interval=0.03)
     assert list(directory.glob("snapshots/gen-*/work/CURRENT"))
     kill(elected)
     start(elected)
@@ -432,7 +477,6 @@ def snapshot_recovery(primary):
 
 def restart_history(primary):
     import json
-    from concurrent.futures import ThreadPoolExecutor
     from dataclasses import asdict, replace
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "history"))
@@ -488,8 +532,7 @@ def restart_history(primary):
     advance(primary, 25)
     for i in nodes:
         await_compaction(i, 20)
-    start(lagging)
-    wait_tcp(ports[lagging - 1], nodes, 30)
+    start_ready(lagging)
     primary, _ = recovery_put(primary, "barrier")
     await_record(lagging, "barrier")
     assert list((root / f"n{lagging}").glob("snapshots/gen-*/work/CURRENT"))
@@ -527,25 +570,17 @@ def restart_history(primary):
     # requires exact progress equality even if shutdown was slow.
     time.sleep(1)
     stop_all(False)
-    subprocess.run([sys.argv[4], *(root / f"n{i}" for i in (1, 2, 3))],
+    subprocess.run([options.compare_replicas, *(root / f"n{i}" for i in (1, 2, 3))],
                    check=True, timeout=15)
 
 
 def slow_sync(primary, base):
-    from concurrent.futures import ThreadPoolExecutor
-
     def log(i):
         return (root / f"{i}.log").read_text()
 
-    def wait_until(predicate, seconds, reason):
-        deadline = time.monotonic() + seconds
-        while not predicate():
-            assert time.monotonic() < deadline, reason
-            time.sleep(0.005)
-
     peers = [i for i in nodes if i != primary]
     beats = log(primary).count("probe_heartbeat")
-    wait_until(lambda: log(primary).count("probe_heartbeat") > beats, 2, "no heartbeat before stall")
+    wait_until(lambda: log(primary).count("probe_heartbeat") > beats, "no heartbeat before stall", timeout=2)
     offsets = {i: len(log(i)) for i in peers}
     # 单条基线不启用批量适配器，阻塞首次同步。两种三条提案均阻塞第二段。
     single = scenario == "single_slow"
@@ -556,7 +591,7 @@ def slow_sync(primary, base):
     with ThreadPoolExecutor(max_workers=len(keys)) as pool:
         writes = [pool.submit(call, primary, *put(key)) for key in keys]
         try:
-            wait_until((root / f"{primary}.arm.hit").exists, 3, "missed sync gate")
+            wait_until((root / f"{primary}.arm.hit").exists, "missed sync gate")
             start = time.monotonic()
             beats = log(primary).count("probe_heartbeat")
             assert sum(contains(primary, key) for key in keys) == (1 if single else 2)
@@ -588,7 +623,7 @@ def slow_sync(primary, base):
                 for key, version in zip(keys, versions):
                     verify(current, key, version)
                 return
-            wait_until(newest_leader, 4, "no replacement during stalled sync")
+            wait_until(newest_leader, "no replacement during stalled sync", timeout=4)
             elapsed = (time.monotonic() - start) * 1000
             while True:
                 replacement = newest_leader()
@@ -631,7 +666,6 @@ def slow_sync(primary, base):
 
 
 def batch_fault(primary, base):
-    from concurrent.futures import ThreadPoolExecutor
     followers = [i for i in nodes if i != primary]
     quorum = scenario in ("batch_quorum", "group_follower_quorum")
     shared = scenario in ("group_small", "group_cross")
@@ -647,10 +681,8 @@ def batch_fault(primary, base):
             # 多数派测试阻塞两个跟随者，组提交测试阻塞 Leader。
 
             try:
-                deadline = time.monotonic() + 3
-                while not all((root / f"{i}.arm.hit").exists() for i in victims):
-                    assert time.monotonic() < deadline, "missed sync gate"
-                    time.sleep(0.002)
+                wait_until(lambda: all((root / f"{i}.arm.hit").exists() for i in victims),
+                           "missed sync gate", interval=0.002)
                 for i in victims:
                     count = 3 if scenario in ("group_small", "group_follower_quorum") else 2
                     assert sum(contains(i, key) for key in keys) == count, "wrong sync boundary"
@@ -703,8 +735,7 @@ def batch_fault(primary, base):
         verify(elected, key, rev)
         revisions.append(rev)
     assert len(set(revisions)) == 3
-    start(primary)
-    wait_tcp(ports[primary - 1], nodes, 30)
+    start_ready(primary)
     # 在原主回归后写新标记，避免旧的未提交后缀被当作追平证据。
     marker = revision(ok(elected, *put("after-batch")))
     await_record(primary, "after-batch")
@@ -716,7 +747,6 @@ def batch_fault(primary, base):
 
 
 def batch_probe(primary, base):
-    from concurrent.futures import ThreadPoolExecutor
     # 三个操作互不依赖，任何排队顺序都应得到不同的结果。
     log_path = root / f"{primary}.log"
     before = log_path.read_text()
@@ -732,15 +762,14 @@ def batch_probe(primary, base):
     with ThreadPoolExecutor(max_workers=3) as pool:
         futures = [pool.submit(call, primary, *a) for a in args]
         if scenario == "group_drain":
-            deadline = time.monotonic() + 3
+            expected = before.count("probe_enqueued") + len(args)
             try:
-                while log_path.read_text().count("probe_enqueued") < before.count("probe_enqueued") + 3:
-                    assert time.monotonic() < deadline, "missing queued requests"
-                    time.sleep(0.002)
+                wait_until(lambda: log_path.read_text().count("probe_enqueued") >= expected,
+                           "missing queued requests", interval=0.002)
             finally:
                 (root / f"{primary}.release").touch()
         created, conflict, read = [f.result() for f in futures]
-    log = (root / f"{primary}.log").read_text()
+    log = log_path.read_text()
     if scenario in ("batch_apply_crash", "batch_apply_error"):
         assert all(not r.stdout.startswith(("KV_STATUS_OK", "KV_STATUS_CONFLICT"))
                    for r in (created, conflict, read)), (created, conflict, read)
@@ -760,16 +789,9 @@ def batch_probe(primary, base):
     if scenario == "batch_apply_snapshot":
         await_compaction(primary, 9)
         # 压缩先发布 WAL 边界，快照回调返回后才打印最终结果。
-        deadline = time.monotonic() + 5
-        while True:
-            log = log_path.read_text()
-            assert nodes[primary].poll() is None and "index=12 ok=" not in log, log
-            if "index=13 ok=1" in log:
-                break
-            assert time.monotonic() < deadline, log
-            time.sleep(0.01)
+        log = wait_log(primary, "index=13 ok=1", forbidden="index=12 ok=")
         assert "apply_probe first=11 count=3" in log, log
-    if apply_batch:
+    if options.apply_batch:
         assert re.search(r"apply_probe first=\d+ count=3", log), log
     assert "batch_probe bound=3 valid=1" in log
     if scenario in ("group_mixed", "group_drain", "group_config", "group_follower"):
@@ -789,13 +811,7 @@ def batch_probe(primary, base):
         for node in nodes:
             if node == primary:
                 continue
-            deadline = time.monotonic() + 5
-            while True:
-                replica = (root / f"{node}.log").read_text()
-                if re.search(r"follower_batch first=\d+ count=3", replica):
-                    break
-                assert nodes[node].poll() is None and time.monotonic() < deadline, replica
-                time.sleep(0.01)
+            wait_log(node, r"follower_batch first=\d+ count=3")
     kill(primary)
     replacement = leader()
     verify(replacement, "new-key", written)
@@ -809,19 +825,24 @@ def batch_probe(primary, base):
         verify(leader(), "new-key", written)
 
 
+def flag(node, suffix):
+    return root / f"{node}.index-{suffix}"
+
+
+@contextmanager
+def blocked_apply(pool, primary, key, interval):
+    # 在等待写请求完成之前释放 Apply，包括读断言失败的路径。
+    flag(primary, "apply").touch()
+    try:
+        writer = pool.submit(ok, primary, *put(key))
+        wait_until(flag(primary, "apply.hit").exists, "apply gate not reached", interval=interval)
+        yield writer
+    finally:
+        flag(primary, "apply.release").touch()
+
+
 def read_index(primary, base):
-    from concurrent.futures import ThreadPoolExecutor
-
     log = root / f"{primary}.log"
-
-    def wait_for(predicate):
-        deadline = time.monotonic() + 3
-        while not predicate():
-            assert time.monotonic() < deadline, log.read_text()
-            time.sleep(0.002)
-
-    def flag(node, suffix):
-        return root / f"{node}.index-{suffix}"
 
     def probe(node):
         return call(node, "get", "read-index-test")
@@ -829,16 +850,12 @@ def read_index(primary, base):
     assert revision(ok(primary, "get", "read-index-test")) == base
 
     # A committed write is held before application. A fresh quorum alone cannot release the read.
-    flag(primary, "apply").touch()
     with ThreadPoolExecutor(max_workers=2) as pool:
-        writer = pool.submit(ok, primary, *put("before-read-index"))
-        try:
-            wait_for(lambda: flag(primary, "apply.hit").exists())
+        with blocked_apply(pool, primary, "before-read-index", 0.002) as writer:
             reader = pool.submit(probe, primary)
-            wait_for(lambda: "read_index_awaiting_apply" in log.read_text())
+            wait_until(lambda: "read_index_awaiting_apply" in log.read_text(),
+                       "read did not wait for apply", interval=0.002)
             assert not reader.done(), "returned before local application"
-        finally:
-            flag(primary, "apply.release").touch()
         committed = revision(writer.result())
         result = reader.result()
         assert result.returncode == 0 and revision(result.stdout) == committed, result
@@ -849,13 +866,15 @@ def read_index(primary, base):
     flag(voter, "response").touch()
     with ThreadPoolExecutor(max_workers=1) as pool:
         try:
-            wait_for(lambda: flag(voter, "response.hit").exists())
+            wait_until(flag(voter, "response.hit").exists, "missed response gate", interval=0.002)
             flag(primary, "block").touch()
             before = log.read_text().count("read_index_awaiting_quorum")
             pending = pool.submit(probe, primary)
-            wait_for(lambda: log.read_text().count("read_index_awaiting_quorum") > before)
+            wait_until(lambda: log.read_text().count("read_index_awaiting_quorum") > before,
+                       "no new quorum round", interval=0.002)
             flag(voter, "response.release").touch()
-            wait_for(lambda: f"read_index_previous_reply peer={voter}" in log.read_text())
+            wait_until(lambda: f"read_index_previous_reply peer={voter}" in log.read_text(),
+                       "missing reply from previous round", interval=0.002)
             old = pending.result()
             assert old.stdout.startswith("KV_STATUS_TIMEOUT"), old
         finally:
@@ -878,21 +897,6 @@ def read_index(primary, base):
 
 
 def read_index_rpc(primary, base):
-    from concurrent.futures import ThreadPoolExecutor
-
-    def flag(node, suffix):
-        return root / f"{node}.index-{suffix}"
-
-    def wait_until(predicate, seconds=3):
-        deadline = time.monotonic() + seconds
-        while not predicate():
-            assert time.monotonic() < deadline, (primary, "ReadIndex test gate not reached")
-            time.sleep(0.005)
-
-    def check(i, key, version):
-        reply = ok(i, "get", key)
-        assert revision(reply) == version and f'value="{put(key)[-1]}"' in reply, reply
-
     with ThreadPoolExecutor(max_workers=4) as pool:
         futures = [pool.submit(call, primary, "get", key)
                    for key in ("base", "missing", "base", "missing") * 5]
@@ -906,20 +910,16 @@ def read_index_rpc(primary, base):
     marker = revision(ok(primary, *put("after-pure-reads")))
     assert marker == base + 1, "a pure read advanced the Raft log"
 
-    flag(primary, "apply").touch()
     log = root / f"{primary}.log"
     with ThreadPoolExecutor(max_workers=3) as pool:
-        first = pool.submit(ok, primary, *put("read-index-applied"))
-        try:
-            wait_until(lambda: flag(primary, "apply.hit").exists())
+        with blocked_apply(pool, primary, "read-index-applied", 0.005) as first:
             count = log.read_text().count("read_index_rpc count=")
             reading = pool.submit(call, primary, "get", "read-index-applied")
-            wait_until(lambda: log.read_text().count("read_index_rpc count=") > count)
+            wait_until(lambda: log.read_text().count("read_index_rpc count=") > count,
+                       "read RPC did not start")
             second = pool.submit(ok, primary, *put("write-during-read"))
             await_record(primary, "write-during-read")
             assert not reading.done(), "Get returned while its required apply was blocked"
-        finally:
-            flag(primary, "apply.release").touch()
         version = revision(first.result())
         result = reading.result()
         assert result.returncode == 0 and revision(result.stdout) == version, result
@@ -937,24 +937,21 @@ def read_index_rpc(primary, base):
     await_compaction(victim, 20, minimum=True)
     await_record(victim, snap_key)
     primary = leader()
-    check(primary, snap_key, saved)
+    check_value(primary, snap_key, saved)
 
     # Keep the former leader's brpc port alive while isolating its Raft channel.
     flag(primary, "isolate").touch()
     others = [i for i in nodes if i != primary]
-    replacement = None
-    election_deadline = time.monotonic() + 15
-    while replacement is None and time.monotonic() < election_deadline:
+
+    def readable_peer():
         for candidate in others:
             result = call(candidate, "get", snap_key)
             if result.returncode == 0 and result.stdout.startswith("KV_STATUS_OK"):
-                replacement = candidate
-                break
-        if replacement is None:
-            time.sleep(0.05)
-    assert replacement is not None
+                return candidate
+
+    replacement = wait_until(readable_peer, "no peer served snapshot key", timeout=15, interval=0.05)
     newer = revision(ok(replacement, *put("new-term-read")))
-    check(replacement, "new-term-read", newer)
+    check_value(replacement, "new-term-read", newer)
     stale = call(primary, "get", "new-term-read")
     assert stale.stdout.startswith(("KV_STATUS_TIMEOUT", "KV_STATUS_NOT_LEADER",
                                     "KV_STATUS_UNAVAILABLE")), stale
@@ -964,7 +961,8 @@ def read_index_rpc(primary, base):
     started = replacement_log.read_text().count("read_index_rpc count=")
     with ThreadPoolExecutor(max_workers=1) as pool:
         waiting = pool.submit(call, replacement, "get", "base")
-        wait_until(lambda: replacement_log.read_text().count("read_index_rpc count=") > started)
+        wait_until(lambda: replacement_log.read_text().count("read_index_rpc count=") > started,
+                   "shutdown read RPC did not start")
         assert not waiting.done()
         child = nodes.pop(replacement)
         child.terminate()

@@ -70,17 +70,10 @@ StatusOr<ClusterConfig> loadClusterConfig(const std::string& path) {
             !endpoints.insert(endpointKey(node.host(), node.raft_port())).second) {
             return StatusOr<ClusterConfig>(Status::InvalidRequest);
         }
-        NodeConfig copied;
-        copied.id = node.id();
-        copied.host = node.host();
-        copied.client_port = node.client_port();
-        copied.raft_port = node.raft_port();
-        std::filesystem::path data_dir(node.data_dir());
-        if (data_dir.is_relative()) {
-            data_dir = base_dir / data_dir;
-        }
-        copied.data_dir = data_dir.lexically_normal().string();
-        config.nodes.push_back(std::move(copied));
+        // 绝对路径会替换左侧目录，相对路径以配置文件所在目录为基准。
+        const auto path = (base_dir / node.data_dir()).lexically_normal();
+        config.nodes.push_back({node.id(), node.host(), node.client_port(), node.raft_port(),
+                                path.string()});
     }
 
     if (config.findNode(config.bootstrap_node_id) == nullptr) {

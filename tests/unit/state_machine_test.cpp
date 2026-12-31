@@ -7,7 +7,6 @@
 
 #include <cstdint>
 #include <filesystem>
-#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -16,8 +15,8 @@
 
 #include <rocksdb/db.h>
 
-#include "command.pb.h"
 #include "statekv/kv/state_machine.h"
+#include "support/kv.h"
 #include "support/temp_dir.h"
 
 namespace {
@@ -26,43 +25,11 @@ using statekv::ApplyResult;
 using statekv::Index;
 using statekv::KVStateMachine;
 using statekv::Status;
+using statekv::test::Encode;
+using statekv::test::MakeCommand;
+using statekv::test::Open;
 using statekv::test::TempDir;
 using statekv::v4::Command;
-
-std::string Encode(const Command& command) {
-    std::string bytes;
-    if (!command.SerializeToString(&bytes)) {
-        throw std::runtime_error("serialize command failed");
-    }
-    return bytes;
-}
-
-Command MakeCommand(Command::Op op, std::string key = {}, std::string value = {},
-                    std::string client_id = {}, std::uint64_t request_id = 0,
-                    std::uint64_t expected_revision = 0) {
-    Command command;
-    command.set_format_version(1);
-    command.set_op(op);
-    command.set_key(std::move(key));
-    command.set_value(std::move(value));
-    command.set_client_id(std::move(client_id));
-    command.set_request_id(request_id);
-    command.set_expected_revision(expected_revision);
-    return command;
-}
-
-std::unique_ptr<KVStateMachine> Open(const std::string& path, std::size_t max_clients = 1024,
-                                     std::function<Status()> before_batch_write = {}) {
-    KVStateMachine::Options options;
-    options.db_path = path;
-    options.max_clients = max_clients;
-    options.before_batch_write = std::move(before_batch_write);
-    auto opened = KVStateMachine::open(std::move(options));
-    if (opened.status() != Status::Ok) {
-        throw std::runtime_error("open state machine failed");
-    }
-    return std::move(opened).value();
-}
 
 ApplyResult Apply(KVStateMachine& machine, Index index, const Command& command) {
     auto result = machine.apply(index, Encode(command));
@@ -159,7 +126,9 @@ TEST(StateMachineTest, Section63SequenceAndRetrySemantics) {
     EXPECT_EQ(result.value, "x");
     EXPECT_EQ(result.revision, 41U);
 
-    result = Apply(*machine, 43, MakeCommand(Command::OP_CAS, "A", "y", "c", 2, 41));
+    const auto update = MakeCommand(Command::OP_CAS, "A", "y", "c",
+                                  /*request_id=*/2, /*expected_revision=*/41);
+    result = Apply(*machine, 43, update);
     ASSERT_EQ(result.status, Status::Ok);
     EXPECT_EQ(result.revision, 43U);
 
@@ -168,22 +137,24 @@ TEST(StateMachineTest, Section63SequenceAndRetrySemantics) {
     ASSERT_EQ(machine->appliedIndex(), 43U);
 
     // 同一业务请求重试命中摘要缓存，版本不随重复日志增长。
-    result = Apply(*machine, 44, MakeCommand(Command::OP_CAS, "A", "y", "c", 2, 41));
+    result = Apply(*machine, 44, update);
     ASSERT_EQ(result.status, Status::Ok);
     EXPECT_EQ(result.revision, 43U);
     EXPECT_EQ(machine->appliedIndex(), 44U);
 
-    result = Apply(*machine, 45, MakeCommand(Command::OP_CAS, "A", "z", "c", 3, 41));
+    const auto conflict = MakeCommand(Command::OP_CAS, "A", "z", "c",
+                                  /*request_id=*/3, /*expected_revision=*/41);
+    result = Apply(*machine, 45, conflict);
     ASSERT_EQ(result.status, Status::Conflict);
     EXPECT_EQ(result.revision, 43U);
 
     // 小于 lastRequestId 的旧请求不重新执行，也不覆盖最近一次结果。
-    result = Apply(*machine, 46, MakeCommand(Command::OP_CAS, "A", "y", "c", 2, 41));
+    result = Apply(*machine, 46, update);
     ASSERT_EQ(result.status, Status::StaleRequest);
     EXPECT_EQ(result.revision, 0U);
 
     // 最近一次请求的重试返回缓存的冲突结果，而不是按当前版本重新判定。
-    result = Apply(*machine, 47, MakeCommand(Command::OP_CAS, "A", "z", "c", 3, 41));
+    result = Apply(*machine, 47, conflict);
     ASSERT_EQ(result.status, Status::Conflict);
     EXPECT_EQ(result.revision, 43U);
 

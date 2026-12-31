@@ -124,7 +124,15 @@ cfg=config/cluster.textproto
 
 ## 测试
 
-以下命令使用独立临时目录启动测试集群，无需手动启动服务。
+只验证状态机、Raft、WAL 和快照恢复时，可使用 `core` 预设。它需要上面的核心依赖和 GoogleTest，跳过 brpc、服务端、客户端和三节点 RPC 测试。构建目录为 `build/core`，与完整构建隔离。
+
+```bash
+cmake --preset core
+cmake --build --preset core
+ctest --preset core
+```
+
+完成 `release` 构建后，以下命令使用独立临时目录启动测试集群，无需手动启动服务。
 
 ```bash
 # 三节点读写、换主和重试

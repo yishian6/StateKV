@@ -166,6 +166,14 @@ int __wrap_unlink(const char* name) {
 namespace {
 using namespace statekv;
 
+SegmentedWal::Options faultOptions(const test::TempDir& root, const std::string& cluster) {
+    SegmentedWal::Options options;
+    options.directory = root.path();
+    options.cluster_id = cluster;
+    options.node_id = 1;
+    return options;
+}
+
 Status mutate(SegmentedWal& wal, Operation op) {
     switch (op) {
         case Operation::Batch:
@@ -188,10 +196,7 @@ void exercise(Operation op, bool error) {
     for (int point = 1; point <= 100; ++point) {
         SCOPED_TRACE(point);
         test::TempDir root;
-        SegmentedWal::Options options;
-        options.directory = root.path();
-        options.cluster_id = "fault-test";
-        options.node_id = 1;
+        auto options = faultOptions(root, "fault-test");
         options.segment_size = op == Operation::Prepared ? 4096 : 110;
         bool fatal = false;
         options.on_failure = [&] { fatal = true; };
@@ -278,10 +283,7 @@ TEST(WalFault, LoseUnsyncedDataAndDirectoryEntries) {
                     Operation::PlainAppend}) {
         SCOPED_TRACE(static_cast<int>(op));
         test::TempDir live;
-        SegmentedWal::Options options;
-        options.directory = live.path();
-        options.cluster_id = "power";
-        options.node_id = 1;
+        auto options = faultOptions(live, "power");
         options.segment_size = (op == Operation::PlainAppend || op == Operation::Prepared) ? 4096 : 110;
         auto opened = SegmentedWal::open(options);
         ASSERT_EQ(opened.status(), Status::Ok);
@@ -348,10 +350,7 @@ TEST(WalFault, LoseUnsyncedDataAndDirectoryEntries) {
 TEST(WalFault, RewriteGroupsRecordsAndPreservesOffsets) {
     using namespace statekv;
     test::TempDir root;
-    SegmentedWal::Options options;
-    options.directory = root.path();
-    options.cluster_id = "rewrite";
-    options.node_id = 1;
+    auto options = faultOptions(root, "rewrite");
     options.segment_size = 1024 * 1024;
     std::vector<WalEntry> batch(32, {1, 1, "record"});
     batch.push_back({2, 1, std::string(SegmentedWal::kGroupBytes, 'x')});
@@ -376,10 +375,7 @@ TEST(WalFault, RewriteGroupsRecordsAndPreservesOffsets) {
 
 TEST(WalFault, BatchSyncCountAndFailedSync) {
     statekv::test::TempDir root;
-    statekv::SegmentedWal::Options options;
-    options.directory = root.path();
-    options.cluster_id = "batch";
-    options.node_id = 1;
+    auto options = faultOptions(root, "batch");
     auto opened = statekv::SegmentedWal::open(options);
     ASSERT_EQ(opened.status(), statekv::Status::Ok);
     auto& wal = *opened.value();
@@ -401,10 +397,7 @@ TEST(WalFault, BatchSyncCountAndFailedSync) {
 TEST(WalFault, NoEarlyReplyAndRejectWaitingAfterSyncFailure) {
     using namespace statekv;
     test::TempDir root;
-    SegmentedWal::Options options;
-    options.directory = root.path();
-    options.cluster_id = "gate";
-    options.node_id = 1;
+    auto options = faultOptions(root, "gate");
     auto opened = SegmentedWal::open(options);
     ASSERT_EQ(opened.status(), Status::Ok);
     SyncGate block;
@@ -426,10 +419,7 @@ TEST(WalFault, NoEarlyReplyAndRejectWaitingAfterSyncFailure) {
 TEST(WalFault, CompactionReadsContiguousBlocks) {
     using namespace statekv;
     test::TempDir root;
-    SegmentedWal::Options options;
-    options.directory = root.path();
-    options.cluster_id = "scan";
-    options.node_id = 1;
+    auto options = faultOptions(root, "scan");
     options.segment_size = 8 * 1024 * 1024;
     auto opened = SegmentedWal::open(options);
     ASSERT_EQ(opened.status(), Status::Ok);
@@ -447,10 +437,7 @@ TEST(WalFault, CompactionReadsContiguousBlocks) {
 TEST(WalFault, PreparedCutoverOnlyCopiesConcurrentTail) {
     using namespace statekv;
     test::TempDir root;
-    SegmentedWal::Options options;
-    options.directory = root.path();
-    options.cluster_id = "prepare";
-    options.node_id = 1;
+    auto options = faultOptions(root, "prepare");
     {
         auto opened = SegmentedWal::open(options);
         ASSERT_EQ(opened.status(), Status::Ok);
@@ -476,10 +463,7 @@ TEST(WalFault, BackgroundSegmentSyncDoesNotBlockAppend) {
     using namespace statekv;
     using namespace std::chrono_literals;
     test::TempDir root;
-    SegmentedWal::Options options;
-    options.directory = root.path();
-    options.cluster_id = "concurrent";
-    options.node_id = 1;
+    auto options = faultOptions(root, "concurrent");
     auto opened = SegmentedWal::open(options);
     ASSERT_EQ(opened.status(), Status::Ok);
     auto& wal = *opened.value();
@@ -504,10 +488,7 @@ TEST(WalFault, BackgroundSegmentSyncDoesNotBlockAppend) {
 TEST(WalFault, PreparedCutoverKeepsAcknowledgedTailAcrossPowerCuts) {
     using namespace statekv;
     test::TempDir live;
-    SegmentedWal::Options options;
-    options.directory = live.path();
-    options.cluster_id = "prepared-tail";
-    options.node_id = 1;
+    auto options = faultOptions(live, "prepared-tail");
     auto opened = SegmentedWal::open(options);
     ASSERT_EQ(opened.status(), Status::Ok);
     auto& wal = *opened.value();

@@ -35,4 +35,14 @@ inline void mark(char, std::uint64_t, std::uint64_t = 0) noexcept {}
 inline void append(std::uint64_t) noexcept {}
 #endif
 
+// 配置日志也同步写入，但不参与业务请求的耗时统计。
+template <typename Write>
+auto write(std::uint64_t index, bool enabled, Write operation) {
+    if (!enabled) return operation();
+    mark('K', index);
+    auto result = operation();
+    mark('V', index);
+    return result;
+}
+
 }  // namespace statekv::trace

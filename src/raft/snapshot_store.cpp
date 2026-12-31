@@ -19,6 +19,8 @@
 
 #include "snapshot.pb.h"
 #include "statekv/common/crc32c.h"
+#include "statekv/common/file_io.h"
+#include "statekv/common/little_endian.h"
 #include "statekv/common/unique_fd.h"
 
 namespace statekv {
@@ -96,19 +98,18 @@ Status readManifest(const fs::path& path, Manifest& manifest) {
     if (!S_ISREG(st.st_mode) || st.st_size <= 4 || st.st_size > off_t(kMaxManifest))
         return Status::Corruption;
     std::string data(st.st_size, '\0');
-    std::size_t pos = 0;
-    while (pos < data.size()) {
-        const auto n = ::read(fd.get(), data.data() + pos, data.size() - pos);
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0) return Status::Unavailable;
-        if (!n) return Status::Corruption;
-        pos += n;
-    }
+    // 提前 EOF 表示清单损坏，区别于系统调用失败。
+    bool short_read = false;
+    const auto complete = transferAll(data.size(), [&](std::size_t pos, std::size_t left) {
+        const auto n = ::read(fd.get(), data.data() + pos, left);
+        short_read = n == 0;
+        return n;
+    });
+    if (!complete) return short_read ? Status::Corruption : Status::Unavailable;
     std::uint32_t crc = 0;
-    for (int i = 0; i < 4; ++i) {
-        crc = (crc << 8) | static_cast<unsigned char>(data.back());
-        data.pop_back();
-    }
+    auto offset = data.size() - sizeof(crc);
+    if (!readLE(data, offset, crc)) return Status::Corruption;
+    data.resize(data.size() - sizeof(crc));
     if (crc != crc32c(data) || !manifest.ParseFromString(data)) return Status::Corruption;
     return Status::Ok;
 }
@@ -117,18 +118,11 @@ Status commit(const fs::path& dir, const Manifest& manifest) {
     std::string data;
     if (manifest.ByteSizeLong() > kMaxManifest - 4 || !manifest.SerializeToString(&data))
         return Status::Unavailable;
-    const auto crc = crc32c(data);
-    for (int i = 0; i < 4; ++i) data.push_back(static_cast<char>(crc >> (8 * i)));
+    appendLE<std::uint32_t>(data, crc32c(data));
     auto tmp = (dir / "manifest-XXXXXX").string();
     UniqueFd fd(::mkstemp(tmp.data()));
     if (!fd) return Status::Unavailable;
-    std::size_t pos = 0;
-    while (pos < data.size()) {
-        const auto n = ::write(fd.get(), data.data() + pos, data.size() - pos);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return Status::Unavailable;
-        pos += n;
-    }
+    if (!writeAll(fd.get(), data.data(), data.size())) return Status::Unavailable;
     // rename 后目录同步失败时发布结果不确定，不能回删任一代。
     if (::fsync(fd.get()) || ::rename(tmp.c_str(), (dir / "MANIFEST").c_str()) ||
         !syncDir(dir)) return Status::Unavailable;
@@ -280,11 +274,7 @@ Status SnapshotStore::publishImpl(const Capture& captured, Manifest& m,
     m.set_generation(gen.filename().string());
     m.set_cluster(cluster_);
     m.set_node(node_);
-    m.set_index(b.index);
-    m.set_term(b.term);
-    m.set_config_index(b.config_index);
-    m.set_config(b.config);
-    m.set_prefix(b.prefix.data(), b.prefix.size());
+    b.writeTo(m);
     status = inventory(db, m, true);
     phases.inventory_us = elapsed();
     if (status != Status::Ok) return status;
@@ -340,13 +330,7 @@ Status readBlock(const Block& b, std::string& out) {
     if (!fd || ::fstat(fd.get(), &st)) return Status::Unavailable;
     if (!S_ISREG(st.st_mode)) return Status::Corruption;
     out.resize(b.size);
-    for (std::size_t pos = 0; pos < b.size;) {
-        const auto n = ::pread(fd.get(), out.data() + pos, b.size - pos, b.offset + pos);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return Status::Unavailable;
-        pos += n;
-    }
-    return Status::Ok;
+    return preadAll(fd.get(), b.offset, out.data(), b.size) ? Status::Ok : Status::Unavailable;
 }
 }  // namespace
 
@@ -520,12 +504,8 @@ Status SnapshotStream::receive(const nuraft::snapshot& s, Index id, const nuraft
     UniqueFd fd(::open(block.path.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW |
                       (block.offset ? 0 : O_CREAT | O_EXCL), 0600));
     if (!fd) return Status::Unavailable;
-    for (std::size_t pos = 0; pos < block.size;) {
-        const auto n = ::pwrite(fd.get(), payload.data() + pos, block.size - pos, block.offset + pos);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return Status::Unavailable;
-        pos += n;
-    }
+    if (!pwriteAll(fd.get(), block.offset, payload.data(), block.size))
+        return Status::Unavailable;
     if (std::binary_search(starts_.begin(), starts_.end(), id + 1) && ::fsync(fd.get()))
         return Status::Unavailable;
     if (!last) return Status::Ok;

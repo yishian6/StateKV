@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <charconv>
+#include "parse_integer.h"
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -42,8 +42,7 @@ struct Config {
     int number(const std::string& key, int low, int high) const {
         const auto& s = args.at(key);
         int n = 0;
-        auto r = std::from_chars(s.data(), s.data() + s.size(), n);
-        if (r.ec != std::errc() || r.ptr != s.data()+s.size() || n < low || n > high)
+        if (!statekv::parseInteger(s, n) || n < low || n > high)
             throw std::runtime_error(key);
         return n;
     }

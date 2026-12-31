@@ -26,7 +26,7 @@ add_executable(statekv-recovery-node
     ${PROJECT_SOURCE_DIR}/src/raft/disk_log_store.cpp
     ${PROJECT_SOURCE_DIR}/apps/server_main.cpp
     ${PROJECT_SOURCE_DIR}/src/raft/raft_node.cpp)
-target_compile_definitions(statekv-recovery-node PRIVATE STATEKV_TEST_SMALL_SEGMENTS)
+target_compile_definitions(statekv-recovery-node PRIVATE STATEKV_RECOVERY_TEST)
 target_include_directories(statekv-recovery-node PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src)
 target_include_directories(statekv-recovery-node SYSTEM PRIVATE ${BRPC_INCLUDE_DIRS})
 target_link_directories(statekv-recovery-node PRIVATE ${BRPC_STATIC_LIBRARY_DIRS})
@@ -34,35 +34,27 @@ target_link_libraries(statekv-recovery-node PRIVATE
     statekv_rpc statekv_raft statekv_config statekv_service statekv_kv statekv_proto
     statekv_wal RocksDB::rocksdb NuRaft::static_lib ${BRPC_STATIC_LIBRARIES} Threads::Threads)
 
-function(recovery_test scenario)
-    add_test(NAME statekv_recovery_${scenario}
+function(recovery_case name timeout scenario)
+    add_test(NAME statekv_${name}
         COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/recovery_test.py
-        $<TARGET_FILE:statekv-recovery-node> $<TARGET_FILE:statekv-cli> ${scenario})
-    set_tests_properties(statekv_recovery_${scenario} PROPERTIES TIMEOUT 100)
+            $<TARGET_FILE:statekv-recovery-node> $<TARGET_FILE:statekv-cli> ${scenario} ${ARGN})
+    set_tests_properties(statekv_${name} PROPERTIES TIMEOUT ${timeout})
 endfunction()
-recovery_test(batch)
-recovery_test(group_mixed)
-recovery_test(group_drain)
-recovery_test(group_config)
-recovery_test(followers)
-recovery_test(conflict)
-recovery_test(snapshot)
-recovery_test(snapshot_short)
-recovery_test(snapshot_worker)
-recovery_test(snapshot_async_install)
+
+foreach(scenario batch group_mixed group_drain group_config followers conflict
+                 snapshot snapshot_short snapshot_worker snapshot_async_install)
+    recovery_case(recovery_${scenario} 100 ${scenario})
+endforeach()
 if(CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo)$")
     target_sources(statekv-recovery-node PRIVATE node_fault.cpp)
     target_link_options(statekv-recovery-node PRIVATE
         -Wl,--wrap=pwrite,--wrap=fsync,--wrap=fdatasync,--wrap=rename)
     foreach(scenario single_slow batch_slow group_slow group_small group_cross group_error group_crash group_split_error
                      batch_sync batch_crash batch_tail batch_quorum snapshot_crash snapshot_before snapshot_after snapshot_error enospc eio sync manifest crash meta state)
-        recovery_test(${scenario})
+        recovery_case(recovery_${scenario} 100 ${scenario})
     endforeach()
     foreach(scenario snapshot_before snapshot_after snapshot_error)
-        add_test(NAME statekv_async_${scenario}
-            COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/recovery_test.py
-                $<TARGET_FILE:statekv-recovery-node> $<TARGET_FILE:statekv-cli> ${scenario} --async-snapshot)
-        set_tests_properties(statekv_async_${scenario} PROPERTIES TIMEOUT 100)
+        recovery_case(async_${scenario} 100 ${scenario} --async-snapshot)
     endforeach()
 endif()
 
@@ -75,10 +67,7 @@ add_executable(statekv-compare-replicas compare_replicas.cpp)
 target_link_libraries(statekv-compare-replicas PRIVATE statekv_proto RocksDB::rocksdb)
 add_test(NAME statekv_history_model COMMAND ${Python3_EXECUTABLE} -B
     ${PROJECT_SOURCE_DIR}/tests/history/model_test.py)
-add_test(NAME statekv_restart_history COMMAND ${Python3_EXECUTABLE} -B
-    ${CMAKE_CURRENT_SOURCE_DIR}/recovery_test.py $<TARGET_FILE:statekv-recovery-node>
-    $<TARGET_FILE:statekv-cli> snapshot_restart_history $<TARGET_FILE:statekv-compare-replicas>)
-set_tests_properties(statekv_restart_history PROPERTIES TIMEOUT 150)
+recovery_case(restart_history 150 snapshot_restart_history $<TARGET_FILE:statekv-compare-replicas>)
 
 if(CMAKE_CXX_FLAGS MATCHES "-fsanitize=address")
     target_sources(statekv-recovery-node PRIVATE brpc_pool_lsan.cpp)
@@ -86,26 +75,18 @@ if(CMAKE_CXX_FLAGS MATCHES "-fsanitize=address")
 endif()
 
 if(STATEKV_BATCH_APPLY)
-    recovery_test(follower_catchup)
-    recovery_test(read_index)
-    recovery_test(read_index_rpc)
+    foreach(scenario follower_catchup read_index read_index_rpc)
+        recovery_case(recovery_${scenario} 100 ${scenario})
+    endforeach()
     set(apply_scenarios batch group_config group_follower batch_apply_snapshot snapshot_restart_history)
     if(CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo)$")
         list(APPEND apply_scenarios batch_apply_crash batch_apply_error group_follower_quorum)
     endif()
     foreach(limit 8 16)
         foreach(scenario IN LISTS apply_scenarios)
-            set(test_name statekv_apply_${limit}_${scenario})
-            add_test(NAME ${test_name}
-                COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/recovery_test.py
-                    $<TARGET_FILE:statekv-recovery-node> $<TARGET_FILE:statekv-cli>
-                    ${scenario} $<TARGET_FILE:statekv-compare-replicas> --apply-batch ${limit})
-            set_tests_properties(${test_name} PROPERTIES TIMEOUT 150)
+            recovery_case(apply_${limit}_${scenario} 150 ${scenario}
+                $<TARGET_FILE:statekv-compare-replicas> --apply-batch ${limit})
         endforeach()
     endforeach()
-    add_test(NAME statekv_apply_8_read_index_rpc
-        COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/recovery_test.py
-                $<TARGET_FILE:statekv-recovery-node> $<TARGET_FILE:statekv-cli>
-                read_index_rpc --apply-batch 8)
-    set_tests_properties(statekv_apply_8_read_index_rpc PROPERTIES TIMEOUT 120)
+    recovery_case(apply_8_read_index_rpc 120 read_index_rpc --apply-batch 8)
 endif()

@@ -4,7 +4,7 @@
 #include <thread>
 #include <future>
 #include "raft/snapshot_worker.h"
-#include "command.pb.h"
+#include "support/kv.h"
 #include "statekv/common/crc32c.h"
 #include <random>
 #include <filesystem>
@@ -38,20 +38,27 @@ TEST(SnapshotWorkerTest, OneOutstandingTaskAndDrainBeforeStop) {
     EXPECT_FALSE(worker.submit([] {}));
 }
 
-TEST(SnapshotStoreTest, BackgroundPublicationRetainsCapturedProgressAndClientCount) {
+KVStateMachine::Options liveOptions(const test::TempDir& root) {
+    KVStateMachine::Options options;
+    options.db_path = root.path() + "/live";
+    options.cluster_id = "local";
+    options.node_id = 2;
+    return options;
+}
+
+class SnapshotStoreTest : public ::testing::Test {
+protected:
     test::TempDir root;
-    KVStateMachine::Options opts;
-    opts.db_path = root.path() + "/live";
-    opts.cluster_id = "local";
-    opts.node_id = 2;
-    auto opened = KVStateMachine::open(opts);
-    ASSERT_EQ(opened.status(), Status::Ok);
-    auto& machine = *opened.value();
-    SnapshotStore store(root.path(), "local", 2, machine);
-    ASSERT_EQ(machine.advanceAppliedIndex(1, 1, "cfg"), Status::Ok);
-    ASSERT_EQ(store.publish({1, 1, 1, "cfg", machine.appliedPrefix()}), Status::Ok);
-    ASSERT_EQ(machine.advanceAppliedIndex(2, 2, "next"), Status::Ok);
-    const auto prefix = machine.appliedPrefix();
+    const KVStateMachine::Options options = liveOptions(root);
+    std::unique_ptr<KVStateMachine> machine = test::Open(options);
+    SnapshotStore store{root.path(), options.cluster_id, options.node_id, *machine};
+};
+
+TEST_F(SnapshotStoreTest, BackgroundPublicationRetainsCapturedProgressAndClientCount) {
+    ASSERT_EQ(machine->advanceAppliedIndex(1, 1, "cfg"), Status::Ok);
+    ASSERT_EQ(store.publish({1, 1, 1, "cfg", machine->appliedPrefix()}), Status::Ok);
+    ASSERT_EQ(machine->advanceAppliedIndex(2, 2, "next"), Status::Ok);
+    const auto prefix = machine->appliedPrefix();
     auto frozen = store.capture({2, 2, 2, "next", prefix});
     ASSERT_EQ(frozen.status(), Status::Ok);
     SnapshotWorker worker;
@@ -61,79 +68,56 @@ TEST(SnapshotStoreTest, BackgroundPublicationRetainsCapturedProgressAndClientCou
         auto sender = SnapshotStream::finishSender(store, frozen.value(), timings);
         finished.set_value(sender.status());
     }));
-    v4::Command cmd;
-    cmd.set_format_version(1);
-    cmd.set_op(v4::Command::OP_PUT);
-    cmd.set_key("after");
-    cmd.set_client_id("new-client");
-    cmd.set_request_id(1);
-    EXPECT_EQ(machine.apply(3, cmd.SerializeAsString(), 2).status(), Status::Ok);
+    const auto cmd = test::MakeCommand(v4::Command::OP_PUT, "after", "", "new-client", 1);
+    EXPECT_EQ(machine->apply(3, test::Encode(cmd), 2).status(), Status::Ok);
     worker.stop();
     EXPECT_EQ(finished.get_future().get(), Status::Ok);
     auto published = store.loadLatest();
     ASSERT_EQ(published.status(), Status::Ok);
     EXPECT_EQ(published.value().index, 2U);
     EXPECT_EQ(published.value().prefix, prefix);
-    EXPECT_EQ(machine.appliedIndex(), 3U);
+    EXPECT_EQ(machine->appliedIndex(), 3U);
 }
 
-TEST(SnapshotStoreTest, StartupRefusesReplacedOrMissingManifestAfterWalScan) {
-    test::TempDir root;
-    KVStateMachine::Options opts;
-    opts.db_path = root.path() + "/live";
-    opts.cluster_id = "local";
-    opts.node_id = 2;
-    auto opened = KVStateMachine::open(opts);
-    ASSERT_EQ(opened.status(), Status::Ok);
-    auto& machine = *opened.value();
-    SnapshotStore store(root.path(), opts.cluster_id, opts.node_id, machine);
+TEST_F(SnapshotStoreTest, StartupRefusesReplacedOrMissingManifestAfterWalScan) {
     std::unique_ptr<SnapshotStream> sender;
     EXPECT_EQ(SnapshotStream::restore(store, sender).status(), Status::NotFound);
     EXPECT_FALSE(sender);
-    ASSERT_EQ(machine.advanceAppliedIndex(1, 1, "cfg"), Status::Ok);
-    ASSERT_EQ(store.publish({1, 1, 1, "cfg", machine.appliedPrefix()}), Status::Ok);
+    ASSERT_EQ(machine->advanceAppliedIndex(1, 1, "cfg"), Status::Ok);
+    ASSERT_EQ(store.publish({1, 1, 1, "cfg", machine->appliedPrefix()}), Status::Ok);
     const auto boundary = SnapshotStream::restore(store, sender);
     ASSERT_EQ(boundary.status(), Status::Ok);
     ASSERT_TRUE(sender);
     EXPECT_EQ(boundary.value().index, 1U);
-    EXPECT_EQ(boundary.value().prefix, machine.appliedPrefix());
+    EXPECT_EQ(boundary.value().prefix, machine->appliedPrefix());
     EXPECT_EQ(sender->confirmCurrent(store), Status::Ok);
 
     // 模拟 WAL 扫描期间替换成另一份合法清单，单独检查 CRC 无法发现这种变化。
-    ASSERT_EQ(machine.advanceAppliedIndex(2, 2, "next"), Status::Ok);
-    ASSERT_EQ(store.publish({2, 2, 2, "next", machine.appliedPrefix()}), Status::Ok);
+    ASSERT_EQ(machine->advanceAppliedIndex(2, 2, "next"), Status::Ok);
+    ASSERT_EQ(store.publish({2, 2, 2, "next", machine->appliedPrefix()}), Status::Ok);
     EXPECT_EQ(sender->confirmCurrent(store), Status::Corruption);
     ASSERT_TRUE(fs::remove(fs::path(root.path()) / "snapshots/MANIFEST"));
     EXPECT_EQ(sender->confirmCurrent(store), Status::Corruption);
 }
 
-TEST(SnapshotStoreTest, PublishesOnlyCompleteGenerations) {
-    test::TempDir root;
-    KVStateMachine::Options opts;
-    opts.db_path = root.path() + "/live";
-    opts.cluster_id = "local";
-    opts.node_id = 2;
-    auto opened = KVStateMachine::open(opts);
-    ASSERT_EQ(opened.status(), Status::Ok);
-    auto& machine = *opened.value();
-    SnapshotStore store(root.path(), "local", 2, machine);
+TEST_F(SnapshotStoreTest, PublishesOnlyCompleteGenerations) {
     ASSERT_EQ(store.loadLatest().status(), Status::NotFound);
-    ASSERT_EQ(machine.advanceAppliedIndex(1, 1, "first"), Status::Ok);
-    SnapshotBoundary b{1, 1, 1, "first", machine.appliedPrefix()};
+    ASSERT_EQ(machine->advanceAppliedIndex(1, 1, "first"), Status::Ok);
+    SnapshotBoundary b{1, 1, 1, "first", machine->appliedPrefix()};
     ASSERT_EQ(store.publish(b), Status::Ok);
     ASSERT_EQ(store.loadLatest().status(), Status::Ok);
     EXPECT_EQ(store.publish(b), Status::Conflict);
-    EXPECT_EQ(SnapshotStore(root.path(), "local", 3, machine).loadLatest().status(),
+    EXPECT_EQ(SnapshotStore(root.path(), "local", 3, *machine).loadLatest().status(),
               Status::Corruption);
     const auto dir = fs::path(root.path()) / "snapshots";
     fs::path first;
     for (const auto& item : fs::directory_iterator(dir))
         if (item.is_directory()) first = item.path();
     ASSERT_FALSE(first.empty());
-    ASSERT_EQ(machine.advanceAppliedIndex(2, 2, "second"), Status::Ok);
+    ASSERT_EQ(machine->advanceAppliedIndex(2, 2, "second"), Status::Ok);
     EXPECT_EQ(store.publish(b), Status::Conflict);
     EXPECT_EQ(store.loadLatest().value().index, 1U);
-    b = {2, 2, 2, "second", machine.appliedPrefix()};
+    b = {2, 2, 2, "second", machine->appliedPrefix()};
     SnapshotTimings timings;
     auto published = SnapshotStream::publishSender(store, b, timings);
     ASSERT_EQ(published.status(), Status::Ok);
@@ -182,9 +166,7 @@ protected:
             config->get_servers().push_back(nuraft::cs_new<nuraft::srv_config>(
                 id, "127.0.0.1:" + std::to_string(7000 + id)));
         }
-        options.db_path = root.path() + "/live";
-        options.cluster_id = "local";
-        options.node_id = 2;
+        options = liveOptions(root);
         auto opened = KVStateMachine::open(options);
         ASSERT_EQ(opened.status(), Status::Ok);
         auto& machine = *opened.value();
@@ -195,14 +177,9 @@ protected:
         for (int i = 1; i <= 3; ++i) {
             std::string value(65536, 0);
             for (auto& c : value) c = static_cast<char>(random());
-            v4::Command cmd;
-            cmd.set_format_version(1);
-            cmd.set_op(v4::Command::OP_PUT);
-            cmd.set_key(std::to_string(i));
-            cmd.set_value(value);
-            cmd.set_client_id("client");
-            cmd.set_request_id(i);
-            last_command = cmd.SerializeAsString();
+            const auto cmd = test::MakeCommand(v4::Command::OP_PUT, std::to_string(i),
+                                               std::move(value), "client", i);
+            last_command = test::Encode(cmd);
             ASSERT_EQ(machine.apply(i + 1, last_command, 2).status(), Status::Ok);
         }
         SnapshotStore store(root.path(), "local", 2, machine);

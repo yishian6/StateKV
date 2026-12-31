@@ -21,6 +21,16 @@ struct SnapshotBoundary {
     Index config_index = 0;
     std::string config;
     KVStateMachine::Prefix prefix{};
+
+    /// WAL 回收记录和快照清单共享相同的已应用前缀。
+    template <typename Record>
+    void writeTo(Record& record) const {
+        record.set_index(index);
+        record.set_term(term);
+        record.set_config_index(config_index);
+        record.set_config(config);
+        record.set_prefix(prefix.data(), prefix.size());
+    }
 };
 
 // capture 由状态机所有者执行，发布可移交唯一后台任务。发布与安装互斥。
