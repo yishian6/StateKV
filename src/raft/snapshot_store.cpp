@@ -141,7 +141,8 @@ Result SnapshotStore::loadLatest() const {
     return loadVerified(m);
 }
 
-Result SnapshotStore::loadVerified(Manifest& m) const try {
+Result SnapshotStore::loadVerified(Manifest& m,
+        const KVStateMachine::CheckpointView* view) const try {
     const auto dir = fs::absolute(root_) / "snapshots";
     const auto type = fs::symlink_status(dir);
     if (type.type() == fs::file_type::not_found) return Result(Status::NotFound);
@@ -151,14 +152,15 @@ Result SnapshotStore::loadVerified(Manifest& m) const try {
     SnapshotBoundary b{m.index(), m.term(), m.config_index(), m.config(), {}};
     if (m.version() != 1 || m.cluster() != cluster_ || m.node() != node_ ||
         !generationName(m.generation()) || !validBoundary(b) ||
-        b.index > machine_.appliedIndex() || m.prefix().size() != b.prefix.size())
+        b.index > (view ? view->index : machine_.appliedIndex()) || m.prefix().size() != b.prefix.size())
         return Result(Status::Corruption);
     std::memcpy(b.prefix.data(), m.prefix().data(), b.prefix.size());
     const auto gen = dir / m.generation();
     if (!fs::is_directory(fs::symlink_status(gen))) return Result(Status::Corruption);
     status = inventory(gen / "db", m, false);
     if (status != Status::Ok) return Result(status);
-    status = machine_.verifyCheckpoint((gen / "db").string(), b.index, b.prefix);
+    status = view ? view->verify((gen / "db").string(), b.index, b.prefix)
+                  : machine_.verifyCheckpoint((gen / "db").string(), b.index, b.prefix);
     if (status != Status::Ok) return Result(status);
     return Result(std::move(b));
 } catch (const fs::filesystem_error&) {
@@ -182,16 +184,15 @@ Status SnapshotStore::retire(const std::string& generation) const try {
     return Status::Unavailable;
 }
 
-Status SnapshotStore::collectOnStartup() const try {
+Status SnapshotStore::collectOnStartup(const std::string& verified_generation) const try {
     const auto dir = fs::absolute(root_) / "snapshots";
-    Manifest current;
-    const auto status = readManifest(dir / "MANIFEST", current);
-    if (status != Status::Ok) return status;
+    // 保留已核验的发送代。retire 删除每个候选前还会检查磁盘上的当前代。
+    if (!generationName(verified_generation)) return Status::InvalidRequest;
     // 即使上次在 rename 后退出，也须先将当前目录项持久化再清理旧代。
     if (!syncDir(dir)) return Status::Unavailable;
     for (const auto& entry : fs::directory_iterator(dir)) {
         const auto name = entry.path().filename().string();
-        if (name == current.generation() || !generationName(name) ||
+        if (name == verified_generation || !generationName(name) ||
             !fs::is_directory(entry.symlink_status())) continue;
         Manifest marker;
         if (readManifest(entry.path() / "MANIFEST", marker) != Status::Ok ||
@@ -205,8 +206,36 @@ Status SnapshotStore::collectOnStartup() const try {
     return Status::Unavailable;
 }
 
-Status SnapshotStore::publish(const SnapshotBoundary& b, bool automatic,
-                              SnapshotTimings* timings) try {
+StatusOr<SnapshotStore::Capture> SnapshotStore::capture(const SnapshotBoundary& b) try {
+    using Captured = StatusOr<Capture>;
+    if (!validBoundary(b) || !node_ || cluster_.empty()) return Captured(Status::InvalidRequest);
+    if (b.index != machine_.appliedIndex() || b.prefix != machine_.appliedPrefix())
+        return Captured(Status::Conflict);
+    const auto dir = fs::absolute(root_) / "snapshots";
+    fs::create_directory(dir);
+    if (!syncDir(root_)) return Captured(Status::Unavailable);
+    auto name = (dir / "gen-XXXXXX").string();
+    if (!::mkdtemp(name.data())) return Captured(Status::Unavailable);
+    auto view = machine_.captureCheckpoint(b.index, name + "/db");
+    if (view.status() != Status::Ok) return Captured(view.status());
+    Capture captured;
+    captured.view_ = std::move(view).value();
+    captured.boundary_ = b;
+    captured.generation_ = fs::path(name).filename().string();
+    return Captured(std::move(captured));
+} catch (const fs::filesystem_error&) {
+    return StatusOr<Capture>(Status::Unavailable);
+}
+
+Status SnapshotStore::publish(const SnapshotBoundary& b) {
+    auto captured = capture(b);
+    if (captured.status() != Status::Ok) return captured.status();
+    Manifest manifest;
+    return publishImpl(captured.value(), manifest, false, nullptr);
+}
+
+Status SnapshotStore::publishImpl(const Capture& captured, Manifest& m,
+                                  bool automatic, SnapshotTimings* timings) try {
     using Clock = std::chrono::steady_clock;
     auto mark = Clock::now();
     const auto elapsed = [&mark] {
@@ -216,32 +245,29 @@ Status SnapshotStore::publish(const SnapshotBoundary& b, bool automatic,
         return us;
     };
     SnapshotTimings phases;
-    if (!validBoundary(b) || !node_ || cluster_.empty()) return Status::InvalidRequest;
-    if (b.index != machine_.appliedIndex() || b.prefix != machine_.appliedPrefix())
-        return Status::Conflict;
-    const auto old = loadLatest();
+    if (timings) phases.checkpoint_us = timings->checkpoint_us;
+    const auto& b = captured.boundary_;
+    const auto dir = fs::absolute(root_) / "snapshots";
+    const auto gen = dir / captured.generation_;
+    const auto db = gen / "db";
+    Manifest previous;
+    const auto old = loadVerified(previous, &captured.view_);
     phases.previous_us = elapsed();
     if (old.status() == Status::Ok) {
         const auto& prev = old.value();
         if (prev.index >= b.index || prev.term > b.term || prev.config_index > b.config_index ||
-            (prev.config_index == b.config_index && prev.config != b.config))
+            (prev.config_index == b.config_index && prev.config != b.config)) {
+            if (previous.generation() != captured.generation_) fs::remove_all(gen);
             return Status::Conflict;
+        }
     } else if (old.status() != Status::NotFound) {
         return old.status();
     }
 
-    const auto dir = fs::absolute(root_) / "snapshots";
-    fs::create_directory(dir);
-    if (!syncDir(root_)) return Status::Unavailable;
-    auto name = (dir / "gen-XXXXXX").string();
-    if (!::mkdtemp(name.data())) return Status::Unavailable;
-    const fs::path gen(name);
-    const auto db = gen / "db";
-    auto status = machine_.createCheckpoint(b.index, db.string(), &phases.verify_us);
-    phases.checkpoint_us = elapsed() - phases.verify_us;
+    auto status = captured.view_.verify(db.string(), b.index, b.prefix);
+    phases.verify_us = elapsed();
     if (status != Status::Ok) return status;
 
-    Manifest m;
     m.set_version(1);
     m.set_generation(gen.filename().string());
     m.set_cluster(cluster_);
@@ -355,15 +381,64 @@ Status SnapshotStream::layout() {
 
 StatusOr<std::unique_ptr<SnapshotStream>> SnapshotStream::sender(const SnapshotStore& store) {
     using Open = StatusOr<std::unique_ptr<SnapshotStream>>;
-    auto stream = std::make_unique<SnapshotStream>(KVStateMachine::Options{}, 0);
-    auto& m = stream->manifest_;
-    const auto verified = store.loadVerified(m);
-    if (verified.status() != Status::Ok) return Open(verified.status());
-    if (!m.SerializeToString(&stream->header_) || stream->layout() != Status::Ok)
-        return Open(Status::Corruption);
-    stream->db_ = (fs::path(store.root_) / "snapshots" / m.generation() / "db").string();
-    stream->sending_ = true;
+    std::unique_ptr<SnapshotStream> stream;
+    const auto boundary = restore(store, stream);
+    if (boundary.status() != Status::Ok) return Open(boundary.status());
     return Open(std::move(stream));
+}
+
+Result SnapshotStream::restore(const SnapshotStore& store, std::unique_ptr<SnapshotStream>& sender) {
+    auto stream = std::make_unique<SnapshotStream>(KVStateMachine::Options{}, 0);
+    auto verified = store.loadVerified(stream->manifest_);
+    if (verified.status() != Status::Ok) return verified;
+    const auto status = stream->initSender(store);
+    if (status != Status::Ok) return Result(status);
+    sender = std::move(stream);
+    return verified;
+}
+
+Status SnapshotStream::confirmCurrent(const SnapshotStore& store) const {
+    Manifest persisted;
+    const auto read = readManifest(fs::path(store.root_) / "snapshots" / "MANIFEST", persisted);
+    if (read != Status::Ok) return read == Status::NotFound ? Status::Corruption : read;
+    return persisted.SerializeAsString() == header_ ? Status::Ok : Status::Corruption;
+}
+
+StatusOr<std::unique_ptr<SnapshotStream>> SnapshotStream::publishSender(
+        SnapshotStore& store, const SnapshotBoundary& boundary, SnapshotTimings& timings) {
+    const auto start = std::chrono::steady_clock::now();
+    auto captured = store.capture(boundary);
+    if (captured.status() != Status::Ok)
+        return StatusOr<std::unique_ptr<SnapshotStream>>(captured.status());
+    timings.checkpoint_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - start).count();
+    return finishSender(store, captured.value(), timings);
+}
+
+StatusOr<std::unique_ptr<SnapshotStream>> SnapshotStream::finishSender(
+        SnapshotStore& store, const SnapshotStore::Capture& captured, SnapshotTimings& timings) {
+    using Open = StatusOr<std::unique_ptr<SnapshotStream>>;
+    auto stream = std::make_unique<SnapshotStream>(KVStateMachine::Options{}, 0);
+    const auto status = store.publishImpl(captured, stream->manifest_, true, &timings);
+    if (status != Status::Ok) return Open(status);
+
+    // 本次发布已校验检查点并逐文件生成 CRC。只回读正式清单，重启仍走 loadVerified。
+    const auto start = std::chrono::steady_clock::now();
+    const auto initialized = stream->initSender(store);
+    if (initialized != Status::Ok) return Open(initialized);
+    const auto confirmed = stream->confirmCurrent(store);
+    if (confirmed != Status::Ok) return Open(confirmed);
+    timings.sender_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - start).count();
+    return Open(std::move(stream));
+}
+
+Status SnapshotStream::initSender(const SnapshotStore& store) {
+    if (!manifest_.SerializeToString(&header_) || layout() != Status::Ok)
+        return Status::Corruption;
+    db_ = (fs::path(store.root_) / "snapshots" / manifest_.generation() / "db").string();
+    sending_ = true;
+    return Status::Ok;
 }
 
 Status SnapshotStream::read(const nuraft::snapshot& s, Index id,

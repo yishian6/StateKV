@@ -35,53 +35,60 @@ void printUsage(const char* program) {
 #ifdef STATEKV_BATCH_APPLY
               << " [--apply-batch 1|4|8|16] [--follower-batch] [--read-index]"
 #endif
+              << " [--async-snapshot] [--snapshot-distance N]"
               << " [--init | --checkpoint-only]\n";
+}
+
+// 拒绝部分解析、溢出和空值，避免把带尾缀的参数当作有效配置。
+template <typename Integer>
+bool parseInteger(std::string_view token, Integer& value) {
+    const auto end = token.data() + token.size();
+    const auto parsed = std::from_chars(token.data(), end, value);
+    return parsed.ec == std::errc{} && parsed.ptr == end;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+    statekv::RaftNodeOptions raft_options;
     bool initialize = false;
     bool checkpoint_only = false;
-    std::size_t apply_batch = 1;
-    bool follower_batch = false;
-    bool read_index = false;
-    bool group_commit = false;
-    bool single_mutex = false;
     std::string config_path;
     std::uint32_t node_id = 0;
     for (int index = 1; index < argc; ++index) {
         const std::string argument = argv[index];
         if (argument == "--init") {
             initialize = true;
+        } else if (argument == "--async-snapshot") {
+            raft_options.async_snapshot = true;
+        } else if (argument == "--snapshot-distance" && index + 1 < argc) {
+            if (!parseInteger(argv[++index], raft_options.snapshot_distance) ||
+                raft_options.snapshot_distance <= statekv::RaftNodeOptions::kReservedLogItems) {
+                printUsage(argv[0]);
+                return 2;
+            }
         } else if (argument == "--single-mutex") {
-            single_mutex = true;
+            raft_options.single_mutex = true;
 #ifdef STATEKV_BATCH_APPLY
         } else if (argument == "--follower-batch") {
-            follower_batch = true;
+            raft_options.follower_batch = true;
         } else if (argument == "--read-index") {
-            read_index = true;
+            raft_options.read_index = true;
         } else if (argument == "--apply-batch" && index + 1 < argc) {
-            const std::string_view token(argv[++index]);
-            const auto end = token.data() + token.size();
-            const auto parsed = std::from_chars(token.data(), end, apply_batch);
-            if (parsed.ec != std::errc{} || parsed.ptr != end ||
-                !statekv::RaftNodeOptions::supportsApplyBatch(apply_batch)) {
+            if (!parseInteger(argv[++index], raft_options.apply_batch) ||
+                !statekv::RaftNodeOptions::supportsApplyBatch(raft_options.apply_batch)) {
                 printUsage(argv[0]);
                 return 2;
             }
 #endif
         } else if (argument == "--group-commit") {
-            group_commit = true;
+            raft_options.group_commit = true;
         } else if (argument == "--checkpoint-only") {
             checkpoint_only = true;
         } else if (argument == "--config" && index + 1 < argc) {
             config_path = argv[++index];
         } else if (argument == "--node" && index + 1 < argc) {
-            const std::string_view token(argv[++index]);
-            const auto end = token.data() + token.size();
-            const auto parsed = std::from_chars(token.data(), end, node_id);
-            if (parsed.ec != std::errc{} || parsed.ptr != end) {
+            if (!parseInteger(argv[++index], node_id)) {
                 printUsage(argv[0]);
                 return 2;
             }
@@ -128,13 +135,7 @@ int main(int argc, char** argv) {
         std::cerr << "incomplete node storage, refusing initialization\n";
         return 1;
     }
-    statekv::RaftNodeOptions raft_options;
     raft_options.fresh = fresh;
-    raft_options.apply_batch = apply_batch;
-    raft_options.group_commit = group_commit;
-    raft_options.follower_batch = follower_batch;
-    raft_options.read_index = read_index;
-    raft_options.single_mutex = single_mutex;
     raft_options.data_dir = root.string();
     raft_options.cluster_id = config.cluster_id;
     raft_options.node_id = node_id;

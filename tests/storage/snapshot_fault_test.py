@@ -14,6 +14,11 @@ with tempfile.TemporaryDirectory(prefix="skv-publish-") as tmp:
     base = Path(tmp) / "base"
     base.mkdir()
     assert run(base, "init", 1) == 0
+    stale = Path(tmp) / "stale"
+    shutil.copytree(base, stale)
+    shutil.copyfile(stale / "snapshots/MANIFEST", stale / "previous")
+    assert run(stale, "stale", 2) == 0
+    assert run(stale, "check", 1) == 0
     for old in (0, 1):
         for mode in ("crash", "error"):
             outcomes = set()

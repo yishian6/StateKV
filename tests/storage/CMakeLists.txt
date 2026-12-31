@@ -19,7 +19,7 @@ if(CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo)$")
     find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
     add_executable(statekv_snapshot_fault_node snapshot_fault_test.cpp)
     target_include_directories(statekv_snapshot_fault_node PRIVATE ${PROJECT_SOURCE_DIR}/src)
-    target_link_libraries(statekv_snapshot_fault_node PRIVATE statekv_raft)
+    target_link_libraries(statekv_snapshot_fault_node PRIVATE statekv_raft NuRaft::static_lib)
     target_link_options(statekv_snapshot_fault_node PRIVATE
         -Wl,--wrap=write,--wrap=fsync,--wrap=rename)
     add_test(NAME statekv_snapshot_faults

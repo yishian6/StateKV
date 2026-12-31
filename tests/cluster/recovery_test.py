@@ -12,6 +12,7 @@ from pathlib import Path
 from cluster_test import drop_reply, free_ports, wait_tcp, write_config
 
 server, cli, scenario = sys.argv[1:4]
+async_snapshot = "--async-snapshot" in sys.argv or scenario in ("snapshot_worker", "snapshot_async_install")
 apply_batch = sys.argv[-1] if sys.argv[-2] == "--apply-batch" else None
 root = Path(tempfile.mkdtemp(prefix="skv-" + scenario + "-"))
 ports = free_ports()
@@ -24,6 +25,7 @@ def start(i, wait=True, init=False):
     with (root / f"{i}.log").open("ab") as log:
         nodes[i] = subprocess.Popen(
             [server, "--config", config, "--node", str(i)] + (["--init"] if init else [])
+            + (["--async-snapshot"] if async_snapshot else [])
             + (["--apply-batch", apply_batch] if apply_batch else [])
             + (["--follower-batch"] if scenario.startswith("group_follower") else [])
             + (["--read-index"] if scenario == "read_index_rpc" else []),
@@ -240,6 +242,51 @@ def advance(primary, target, *, after_restart=False):
             index = revision(ok(primary, *put(key)))
         if index >= target:
             return index
+
+
+def snapshot_worker(primary, base):
+    gate = root / f"{primary}.snapshot-block"
+    log = root / f"{primary}.log"
+
+    def wait_frozen(index):
+        deadline = time.monotonic() + 5
+        while f"snapshot_frozen index={index}\n" not in log.read_text():
+            assert nodes[primary].poll() is None and time.monotonic() < deadline, log.read_text()[-1000:]
+            time.sleep(0.01)
+
+    gate.touch()
+    try:
+        advance(primary, 12)
+        wait_frozen(12)
+        later = revision(ok(primary, *put("while-frozen")))
+        assert later == 13 and wal_base(primary) == 0
+        assert not (root / f"n{primary}/snapshots/MANIFEST").exists()
+        verify(primary, "while-frozen", later)
+    finally:
+        gate.unlink()
+    await_compaction(primary, 8)
+    gate.touch()
+    try:
+        advance(primary, 24)
+        wait_frozen(24)
+        assert wal_base(primary) == 8
+        child = nodes[primary]
+        child.terminate()
+        time.sleep(0.15)
+        assert child.poll() is None
+    finally:
+        gate.unlink()
+    assert child.wait(timeout=10) == 0
+    nodes.pop(primary)
+    assert wal_base(primary) == 20
+    for i in list(nodes):
+        if i != primary:
+            kill(i)
+    for i in (2, 3, 1):
+        start(i)
+    elected = leader()
+    verify(elected, "base", base)
+    verify(elected, "while-frozen", later)
 
 
 def snapshot_boundary(primary):
@@ -910,7 +957,9 @@ def run():
         return batch_fault(primary, base)
     if scenario == "snapshot_restart_history":
         return restart_history(primary)
-    if scenario in ("snapshot", "snapshot_crash"):
+    if scenario == "snapshot_worker":
+        return snapshot_worker(primary, base)
+    if scenario in ("snapshot", "snapshot_crash", "snapshot_async_install"):
         snapshot_recovery(primary)
     elif scenario.startswith("snapshot_"):
         snapshot_boundary(primary)

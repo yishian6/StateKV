@@ -38,6 +38,9 @@ public:
         const std::vector<nuraft::ptr<nuraft::log_entry>>& entries) override;
 #endif
 
+    /// 后台仅核验已经提交的不可变前缀，单次分块读取由 WAL 内部锁保护。
+    const SegmentedWal& committedLog() const { return *wal_; }
+
     nuraft::ulong next_slot() const override;
     nuraft::ulong start_index() const override;
     nuraft::ptr<nuraft::log_entry> last_entry() const override;
