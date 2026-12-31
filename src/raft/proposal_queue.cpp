@@ -3,17 +3,21 @@
 
 #include <algorithm>
 #include <utility>
+#include "statekv/kv/state_machine.h"
 #include "wal/segmented_wal.h"
 
 namespace statekv {
 
-ProposalQueue::ProposalQueue(ServiceOptions limits, std::chrono::milliseconds timeout)
-    : limits_(limits), timeout_(timeout), timer_([this] { expire(); }) {}
+ProposalQueue::ProposalQueue(ServiceOptions limits, std::chrono::milliseconds timeout,
+                             bool separate_reads)
+    : limits_(limits), timeout_(timeout), separate_reads_(separate_reads),
+      timer_([this] { expire(); }) {}
 
 ProposalQueue::~ProposalQueue() { close(); }
 
-Status ProposalQueue::submit(std::string command, CommandService::Completion callback) {
+Status ProposalQueue::submit(std::string command, CommandService::Completion callback, bool read) {
     const auto size = command.size();
+    const bool queue_read = separate_reads_ && read;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (closed_ || next_ == 0) {
@@ -23,30 +27,41 @@ Status ProposalQueue::submit(std::string command, CommandService::Completion cal
             return Status::Busy;
         }
         const auto id = next_++;
-        pending_.emplace(id, Pending{Clock::now() + timeout_, size, std::move(callback)});
-        queue_.push_back(Item{id, std::move(command)});
-        trace::mark('Q', id, queue_.size());
+        const auto deadline = Clock::now() + timeout_;
+        pending_.emplace(id, Pending{deadline, size, std::move(callback)});
+        auto& queue = queue_read ? reads_ : queue_;
+        queue.push_back(Item{id, std::move(command), deadline});
+        trace::mark('Q', id, queue.size());
         bytes_ += size;
     }
-    available_.notify_one();
+    (queue_read ? reads_available_ : available_).notify_one();
     changed_.notify_one();
     return Status::Ok;
 }
 
 bool ProposalQueue::take(Item& item, std::vector<Item>* extra) {
+    return takeFrom(queue_, available_, item, extra, SegmentedWal::kGroupEntries);
+}
+
+bool ProposalQueue::takeReads(Item& first, std::vector<Item>& extra) {
+    return takeFrom(reads_, reads_available_, first, &extra, KVStateMachine::kMaxReadBatch);
+}
+
+bool ProposalQueue::takeFrom(std::deque<Item>& queue, std::condition_variable& cv, Item& item,
+                             std::vector<Item>* extra, std::size_t limit) {
     if (extra) extra->clear();
     std::unique_lock<std::mutex> lock(mutex_);
     for (;;) {
-        available_.wait(lock, [this] { return closed_ || !queue_.empty(); });
+        cv.wait(lock, [&] { return closed_ || !queue.empty(); });
         if (closed_) {
             return false;
         }
-        item = std::move(queue_.front());
-        queue_.pop_front();
+        item = std::move(queue.front());
+        queue.pop_front();
         auto it = pending_.find(item.id);
         if (it != pending_.end() && Clock::now() < it->second.deadline) {
             trace::mark('T', item.id);
-            if (extra) drainLocked(item, *extra);
+            if (extra) drainLocked(queue, item, *extra, limit);
             return true;
         }
         // 队列中超时的命令还未提案，可以直接拒绝。
@@ -59,25 +74,26 @@ bool ProposalQueue::take(Item& item, std::vector<Item>* extra) {
 std::vector<ProposalQueue::Item> ProposalQueue::drainAfter(const Item& first) {
     std::vector<Item> extra;
     std::lock_guard<std::mutex> lock(mutex_);
-    drainLocked(first, extra);
+    drainLocked(queue_, first, extra, SegmentedWal::kGroupEntries);
     return extra;
 }
 
-void ProposalQueue::drainLocked(const Item& first, std::vector<Item>& extra) {
+void ProposalQueue::drainLocked(std::deque<Item>& queue, const Item& first,
+                                std::vector<Item>& extra, std::size_t limit) {
     constexpr auto prefix = sizeof(std::uint32_t);
-    if (closed_ || queue_.empty() || first.command.size() > SegmentedWal::kGroupBytes - prefix)
+    if (closed_ || queue.empty() || first.command.size() > SegmentedWal::kGroupBytes - prefix)
         return;
     auto remaining = SegmentedWal::kGroupBytes - prefix - first.command.size();
-    extra.reserve(std::min(queue_.size(), SegmentedWal::kGroupEntries - 1));
-    while (!queue_.empty() && extra.size() < SegmentedWal::kGroupEntries - 1) {
-        auto& next = queue_.front();
+    extra.reserve(std::min(queue.size(), limit - 1));
+    while (!queue.empty() && extra.size() < limit - 1) {
+        auto& next = queue.front();
         if (remaining < prefix || next.command.size() > remaining - prefix) break;
         // 过期队首留给 take 统一完成，避免在锁内回调或越过队首。
         const auto it = pending_.find(next.id);
         if (it == pending_.end() || Clock::now() >= it->second.deadline) break;
         remaining -= prefix + next.command.size();
         extra.push_back(std::move(next));
-        queue_.pop_front();
+        queue.pop_front();
     }
 }
 
@@ -160,8 +176,9 @@ void ProposalQueue::expire() {
         last = it->first;
         // 队列按 ID 顺序消费。仍在排队的命令可撤销，已出队的提案保留额度。
         auto callback = std::exchange(it->second.callback, {});
-        if (!queue_.empty() && queue_.front().id == last) {
-            queue_.pop_front();
+        auto& queue = !reads_.empty() && reads_.front().id == last ? reads_ : queue_;
+        if (!queue.empty() && queue.front().id == last) {
+            queue.pop_front();
             bytes_ -= it->second.bytes;
             pending_.erase(it);
         }
@@ -186,9 +203,11 @@ void ProposalQueue::close() {
         positions_.clear();
         has_positions_.store(false, std::memory_order_release);
         queue_.clear();
+        reads_.clear();
         bytes_ = 0;
     }
     available_.notify_all();
+    reads_available_.notify_all();
     changed_.notify_one();
     timer_.join();
     for (auto& pair : pending) {

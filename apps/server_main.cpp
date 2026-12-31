@@ -33,7 +33,7 @@ void handleSignal(int) { stop_requested = 1; }
 void printUsage(const char* program) {
     std::cerr << "usage: " << program << " --config FILE --node ID [--group-commit] [--single-mutex]"
 #ifdef STATEKV_BATCH_APPLY
-              << " [--apply-batch 1|4|8|16] [--follower-batch]"
+              << " [--apply-batch 1|4|8|16] [--follower-batch] [--read-index]"
 #endif
               << " [--init | --checkpoint-only]\n";
 }
@@ -45,6 +45,7 @@ int main(int argc, char** argv) {
     bool checkpoint_only = false;
     std::size_t apply_batch = 1;
     bool follower_batch = false;
+    bool read_index = false;
     bool group_commit = false;
     bool single_mutex = false;
     std::string config_path;
@@ -58,6 +59,8 @@ int main(int argc, char** argv) {
 #ifdef STATEKV_BATCH_APPLY
         } else if (argument == "--follower-batch") {
             follower_batch = true;
+        } else if (argument == "--read-index") {
+            read_index = true;
         } else if (argument == "--apply-batch" && index + 1 < argc) {
             const std::string_view token(argv[++index]);
             const auto end = token.data() + token.size();
@@ -130,6 +133,7 @@ int main(int argc, char** argv) {
     raft_options.apply_batch = apply_batch;
     raft_options.group_commit = group_commit;
     raft_options.follower_batch = follower_batch;
+    raft_options.read_index = read_index;
     raft_options.single_mutex = single_mutex;
     raft_options.data_dir = root.string();
     raft_options.cluster_id = config.cluster_id;

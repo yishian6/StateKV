@@ -25,7 +25,8 @@ def start(i, wait=True, init=False):
         nodes[i] = subprocess.Popen(
             [server, "--config", config, "--node", str(i)] + (["--init"] if init else [])
             + (["--apply-batch", apply_batch] if apply_batch else [])
-            + (["--follower-batch"] if scenario.startswith("group_follower") else []),
+            + (["--follower-batch"] if scenario.startswith("group_follower") else [])
+            + (["--read-index"] if scenario == "read_index_rpc" else []),
             stdout=log, stderr=log,
             env=dict(os.environ, SKV_FAULT="batch" if batch_fault_mode else scenario,
                      SKV_BATCH_FAULT=scenario if batch_fault_mode or scenario == "single_slow" else "",
@@ -725,6 +726,170 @@ def batch_probe(primary, base):
         verify(leader(), "new-key", written)
 
 
+def read_index(primary, base):
+    from concurrent.futures import ThreadPoolExecutor
+
+    log = root / f"{primary}.log"
+
+    def wait_for(predicate):
+        deadline = time.monotonic() + 3
+        while not predicate():
+            assert time.monotonic() < deadline, log.read_text()
+            time.sleep(0.002)
+
+    def flag(node, suffix):
+        return root / f"{node}.index-{suffix}"
+
+    def probe(node):
+        return call(node, "get", "read-index-test")
+
+    assert revision(ok(primary, "get", "read-index-test")) == base
+
+    # A committed write is held before application. A fresh quorum alone cannot release the read.
+    flag(primary, "apply").touch()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writer = pool.submit(ok, primary, *put("before-read-index"))
+        try:
+            wait_for(lambda: flag(primary, "apply.hit").exists())
+            reader = pool.submit(probe, primary)
+            wait_for(lambda: "read_index_awaiting_apply" in log.read_text())
+            assert not reader.done(), "returned before local application"
+        finally:
+            flag(primary, "apply.release").touch()
+        committed = revision(writer.result())
+        result = reader.result()
+        assert result.returncode == 0 and revision(result.stdout) == committed, result
+        assert committed == base + 1, "ReadIndex appended a log"
+
+    # An accepted heartbeat sent before the read cannot acknowledge the new round.
+    voter = next(i for i in nodes if i != primary)
+    flag(voter, "response").touch()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            wait_for(lambda: flag(voter, "response.hit").exists())
+            flag(primary, "block").touch()
+            before = log.read_text().count("read_index_awaiting_quorum")
+            pending = pool.submit(probe, primary)
+            wait_for(lambda: log.read_text().count("read_index_awaiting_quorum") > before)
+            flag(voter, "response.release").touch()
+            wait_for(lambda: f"read_index_previous_reply peer={voter}" in log.read_text())
+            old = pending.result()
+            assert old.stdout.startswith("KV_STATUS_TIMEOUT"), old
+        finally:
+            flag(voter, "response.release").touch()
+            flag(primary, "block").unlink(missing_ok=True)
+    # Suppressing all AppendEntries may have triggered a legitimate election.
+    active = leader()
+    assert revision(ok(active, "get", "read-index-test")) >= committed
+    kill(active)
+    replacement = leader()
+    assert replacement != active
+    current = revision(ok(replacement, *put("new-read-index-term")))
+    assert revision(ok(replacement, "get", "read-index-test")) == current
+    for i in list(nodes):
+        if i != replacement:
+            kill(i)
+    isolated = probe(replacement)
+    assert isolated.stdout.startswith(("KV_STATUS_TIMEOUT", "KV_STATUS_NOT_LEADER",
+                                        "KV_STATUS_UNAVAILABLE")), isolated
+
+
+def read_index_rpc(primary, base):
+    from concurrent.futures import ThreadPoolExecutor
+
+    def flag(node, suffix):
+        return root / f"{node}.index-{suffix}"
+
+    def wait_until(predicate, seconds=3):
+        deadline = time.monotonic() + seconds
+        while not predicate():
+            assert time.monotonic() < deadline, (primary, "ReadIndex test gate not reached")
+            time.sleep(0.005)
+
+    def check(i, key, version):
+        reply = ok(i, "get", key)
+        assert revision(reply) == version and f'value="{put(key)[-1]}"' in reply, reply
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(call, primary, "get", key)
+                   for key in ("base", "missing", "base", "missing") * 5]
+        for j, future in enumerate(futures):
+            reply = future.result()
+            if j % 2:
+                assert reply.stdout.startswith("KV_STATUS_NOT_FOUND"), reply
+            else:
+                assert reply.returncode == 0 and revision(reply.stdout) == base, reply
+                assert f'value="{put("base")[-1]}"' in reply.stdout, reply
+    marker = revision(ok(primary, *put("after-pure-reads")))
+    assert marker == base + 1, "a pure read advanced the Raft log"
+
+    flag(primary, "apply").touch()
+    log = root / f"{primary}.log"
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first = pool.submit(ok, primary, *put("read-index-applied"))
+        try:
+            wait_until(lambda: flag(primary, "apply.hit").exists())
+            count = log.read_text().count("read_index_rpc count=")
+            reading = pool.submit(call, primary, "get", "read-index-applied")
+            wait_until(lambda: log.read_text().count("read_index_rpc count=") > count)
+            second = pool.submit(ok, primary, *put("write-during-read"))
+            await_record(primary, "write-during-read")
+            assert not reading.done(), "Get returned while its required apply was blocked"
+        finally:
+            flag(primary, "apply.release").touch()
+        version = revision(first.result())
+        result = reading.result()
+        assert result.returncode == 0 and revision(result.stdout) == version, result
+        assert f'value="{put("read-index-applied")[-1]}"' in result.stdout, result
+        assert revision(second.result()) == version + 1
+
+    # A returning voter must install a newer snapshot before it can restore quorum.
+    victim = next(i for i in nodes if i != primary)
+    kill(victim)
+    advance(primary, 30)
+    await_compaction(primary, 20, minimum=True)
+    snap_key = "after-read-index-snapshot"
+    saved = revision(ok(primary, *put(snap_key)))
+    start(victim)
+    await_compaction(victim, 20, minimum=True)
+    await_record(victim, snap_key)
+    primary = leader()
+    check(primary, snap_key, saved)
+
+    # Keep the former leader's brpc port alive while isolating its Raft channel.
+    flag(primary, "isolate").touch()
+    others = [i for i in nodes if i != primary]
+    replacement = None
+    election_deadline = time.monotonic() + 15
+    while replacement is None and time.monotonic() < election_deadline:
+        for candidate in others:
+            result = call(candidate, "get", snap_key)
+            if result.returncode == 0 and result.stdout.startswith("KV_STATUS_OK"):
+                replacement = candidate
+                break
+        if replacement is None:
+            time.sleep(0.05)
+    assert replacement is not None
+    newer = revision(ok(replacement, *put("new-term-read")))
+    check(replacement, "new-term-read", newer)
+    stale = call(primary, "get", "new-term-read")
+    assert stale.stdout.startswith(("KV_STATUS_TIMEOUT", "KV_STATUS_NOT_LEADER",
+                                    "KV_STATUS_UNAVAILABLE")), stale
+    assert nodes[primary].poll() is None
+    flag(replacement, "block").touch()
+    replacement_log = root / f"{replacement}.log"
+    started = replacement_log.read_text().count("read_index_rpc count=")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        waiting = pool.submit(call, replacement, "get", "base")
+        wait_until(lambda: replacement_log.read_text().count("read_index_rpc count=") > started)
+        assert not waiting.done()
+        child = nodes.pop(replacement)
+        child.terminate()
+        assert child.wait(timeout=8) == 0
+        response = waiting.result()
+        assert not response.stdout.startswith(("KV_STATUS_OK", "KV_STATUS_NOT_FOUND")), response
+
+
 def run():
     for i in (2, 3, 1):
         start(i, init=True)
@@ -732,6 +897,10 @@ def run():
     base = revision(ok(primary, *put("base")))
     for i in nodes:
         await_record(i, "base")
+    if scenario == "read_index":
+        return read_index(primary, base)
+    if scenario == "read_index_rpc":
+        return read_index_rpc(primary, base)
     if scenario in ("batch", "batch_apply_crash", "batch_apply_error", "batch_apply_snapshot",
                     "group_mixed", "group_drain", "group_config", "group_follower"):
         return batch_probe(primary, base)

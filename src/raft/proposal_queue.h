@@ -22,12 +22,15 @@ public:
     struct Item {
         Attempt id;
         std::string command;
+        std::chrono::steady_clock::time_point deadline{};
     };
 
-    ProposalQueue(ServiceOptions limits, std::chrono::milliseconds timeout);
+    ProposalQueue(ServiceOptions limits, std::chrono::milliseconds timeout,
+                  bool separate_reads = false);
     ~ProposalQueue();
-    Status submit(std::string command, CommandService::Completion callback);
+    Status submit(std::string command, CommandService::Completion callback, bool read = false);
     bool take(Item& item, std::vector<Item>* extra = nullptr);
+    bool takeReads(Item& first, std::vector<Item>& extra);
     /// 仅供故障探针在取出首条后暂停消费者，再收集积压。
     std::vector<Item> drainAfter(const Item& first);
     void finish(Attempt id, const ApplyResult& result);
@@ -50,19 +53,24 @@ private:
         Position position{};
         std::optional<ApplyResult> applied{};
     };
-    void drainLocked(const Item& first, std::vector<Item>& extra);
+    bool takeFrom(std::deque<Item>& queue, std::condition_variable& cv, Item& item,
+                  std::vector<Item>* extra, std::size_t limit);
+    void drainLocked(std::deque<Item>& queue, const Item& first, std::vector<Item>& extra, std::size_t limit);
     void expire();
     void complete(Attempt id, const ApplyResult& result, bool use_applied);
 
     const ServiceOptions limits_;
     const std::chrono::milliseconds timeout_;
+    const bool separate_reads_;
     std::mutex mutex_;
     std::condition_variable available_;
+    std::condition_variable reads_available_;
     std::condition_variable changed_;
     bool closed_ = false;
     Attempt next_ = 1;
     std::size_t bytes_ = 0;
     std::deque<Item> queue_;
+    std::deque<Item> reads_;
     std::map<Attempt, Pending> pending_;
     std::map<Position, Attempt> positions_;
     std::atomic<bool> has_positions_{false};

@@ -73,6 +73,8 @@ if(CMAKE_CXX_FLAGS MATCHES "-fsanitize=address")
 endif()
 
 if(STATEKV_BATCH_APPLY)
+    recovery_test(read_index)
+    recovery_test(read_index_rpc)
     set(apply_scenarios batch group_config group_follower batch_apply_snapshot snapshot_restart_history)
     if(CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo)$")
         list(APPEND apply_scenarios batch_apply_crash batch_apply_error group_follower_quorum)
@@ -87,4 +89,9 @@ if(STATEKV_BATCH_APPLY)
             set_tests_properties(${test_name} PROPERTIES TIMEOUT 150)
         endforeach()
     endforeach()
+    add_test(NAME statekv_apply_8_read_index_rpc
+        COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/recovery_test.py
+                $<TARGET_FILE:statekv-recovery-node> $<TARGET_FILE:statekv-cli>
+                read_index_rpc --apply-batch 8)
+    set_tests_properties(statekv_apply_8_read_index_rpc PROPERTIES TIMEOUT 120)
 endif()

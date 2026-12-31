@@ -116,6 +116,12 @@ ctest --test-dir build/apply -R '^statekv_apply_' --no-tests=error --output-on-f
 
 [复制扩展](patches/nuraft-3.0.0-follower.patch)只合并同一 AppendEntries 请求内连续新增的 2–32 条业务日志，载荷合计最多 256 KiB。单条、重叠、冲突覆盖、配置变更和超限请求沿用原路径。同一段内共享一次数据同步，跨段逐段同步，整批持久化后才能确认。写入失败会停止节点，需排查存储故障并按正常流程恢复。磁盘格式不变，移除参数重启可恢复原路径。
 
+### 可选的 ReadIndex
+
+隔离构建可加 `--read-index`，用于固定三投票节点集群，默认关闭。已有隔离构建需要先重跑 `bash patches/build_apply.sh` 再编译服务端。Leader 将已排队的 Get 分组，在本任期有已提交日志时，为每组通过 AppendEntries 取得一次新的多数派确认。等本地状态机追到安全索引后，再批量读取 RocksDB。Get 不追加 WAL，也不推进应用索引。
+
+每条请求仍有独立超时。无多数派时读取失败，客户端可按原有规则重试。写请求仍走原有 Raft 路径。`--read-index` 可和组提交、批量 Apply 及 Follower 合批一起使用。移除参数并重启可恢复日志读，客户端协议和磁盘格式不变。
+
 ## 测试
 
 以下命令使用独立临时目录启动测试集群，无需手动启动服务。

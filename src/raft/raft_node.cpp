@@ -17,10 +17,12 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -45,6 +47,9 @@ extern "C" void statekv_count_apply(std::size_t) __attribute__((weak));
 #include "group_proposal.h"
 #ifdef STATEKV_TEST_SMALL_SEGMENTS
 #include "batch_probe.h"
+#ifdef STATEKV_BATCH_APPLY
+#include "read_index_probe.h"
+#endif
 #endif
 #include "statekv/kv/state_machine.h"
 
@@ -306,6 +311,22 @@ public:
 
     nuraft::cb_func::ReturnCode event(nuraft::cb_func::Type type, nuraft::cb_func::Param* param) {
         using Callback = nuraft::cb_func;
+#if defined(STATEKV_TEST_SMALL_SEGMENTS) && defined(STATEKV_BATCH_APPLY)
+        if (readIndexProbeEnabled()) {
+            if (type == Callback::ProcessReq) {
+                auto& request = *static_cast<nuraft::req_msg*>(param->ctx);
+                if (request.get_type() != nuraft::msg_type::client_request &&
+                    readIndexProbeFlag(".index-isolate")) return Callback::ReturnNull;
+                if (request.get_type() == nuraft::msg_type::append_entries_request &&
+                    request.log_entries().empty()) pauseReadIndexProbe(".index-response");
+            }
+            if (type == Callback::RequestAppendEntries &&
+                (readIndexProbeFlag(".index-block") || readIndexProbeFlag(".index-isolate")))
+                return Callback::ReturnNull;
+            if (type == Callback::GotAppendEntryRespFromPeer && readIndexProbeFlag(".index-block"))
+                std::fprintf(stderr, "read_index_previous_reply peer=%d\n", param->peerId);
+        }
+#endif
 #ifdef STATEKV_TEST_SMALL_SEGMENTS
         if (type == Callback::HeartBeat) {
             const auto* mode = std::getenv("SKV_BATCH_FAULT");
@@ -463,6 +484,19 @@ public:
     std::size_t limit = 1;
     std::size_t batch_limit() const override { return limit; }
 
+    // NuRaft 在应用线程上调用，与日志应用及在线快照安装串行。
+    StatusOr<KVStateMachine::AppliedRead> readAt(Index index,
+                                               const std::vector<std::string>& keys) {
+        using Result = StatusOr<KVStateMachine::AppliedRead>;
+        if (!index) return Result(Status::NotLeader);
+        if (fatal_.load()) return Result(Status::Unavailable);
+        std::vector<std::string_view> views(keys.begin(), keys.end());
+        auto result = machine_.readApplied(index, views);
+        if (result.status() == Status::Corruption || result.status() == Status::Unavailable)
+            fatal_.store(true, std::memory_order_release);
+        return result;
+    }
+
     // NuRaft 独占应用循环。整批同步成功后，同一循环按索引消费结果。
     // 返回 false 时扩展立即终止节点，不进入任何成功回调。
     bool prepare_batch(nuraft::ulong first,
@@ -479,6 +513,9 @@ public:
             log->get_buf().pos(0);
             if (!decodeCommand(log->get_buf(), entries.back().bytes)) return fail();
         }
+#ifdef STATEKV_TEST_SMALL_SEGMENTS
+        if (readIndexProbeEnabled()) pauseReadIndexProbe(".index-apply");
+#endif
         auto results = machine_.applyBatch(entries);
         if (results.status() != Status::Ok || fatal_.load() ||
             results.value().size() != entries.size()) return fail();
@@ -532,6 +569,9 @@ public:
 #endif
         trace::mark('I', log_idx);
         const auto term = store_->term_at(log_idx);
+#if defined(STATEKV_TEST_SMALL_SEGMENTS) && defined(STATEKV_BATCH_APPLY)
+        if (readIndexProbeEnabled()) pauseReadIndexProbe(".index-apply");
+#endif
         auto applied = machine_.apply(log_idx, command, term);
         if (applied.status() != Status::Ok) {
             fatal_.store(true, std::memory_order_release);
@@ -679,6 +719,10 @@ struct RaftNode::Impl {
     std::mutex submit_mutex;
     bool closing = false;
     std::thread worker;
+#ifdef STATEKV_BATCH_APPLY
+    std::atomic<bool> read_stopping{false};
+    std::thread read_worker;
+#endif
     std::shared_ptr<ProposalQueue> proposals;
 
     std::mutex stop_mutex;
@@ -704,7 +748,8 @@ struct RaftNode::Impl {
 
     Status validate() const {
 #ifndef STATEKV_BATCH_APPLY
-        if (options.follower_batch) return Status::InvalidRequest;
+        if (options.follower_batch || options.read_index)
+            return Status::InvalidRequest;
 #endif
         if (!RaftNodeOptions::supportsApplyBatch(options.apply_batch)) return Status::InvalidRequest;
         if (options.data_dir.empty() || options.cluster_id.empty() ||
@@ -865,14 +910,16 @@ struct RaftNode::Impl {
         batch = scenario && std::string_view(scenario) == "batch";
         shared = sharedProbeEnabled();
         const char* batch_fault = std::getenv("SKV_BATCH_FAULT");
-        if ((scenario && std::string_view(scenario).find("snapshot") == 0) ||
+        if ((scenario && (std::string_view(scenario).find("snapshot") == 0 ||
+                          std::string_view(scenario) == "read_index_rpc")) ||
             (batch_fault && std::string_view(batch_fault) == "batch_apply_snapshot")) {
             params.snapshot_distance_ = 12;
             params.reserved_log_items_ = 4;
         }
 #endif
         // 在 launcher 启动回调前发布队列。共享批必须与配置追加在主锁下串行。
-        proposals = std::make_shared<ProposalQueue>(options.service_options, options.request_timeout);
+        proposals = std::make_shared<ProposalQueue>(options.service_options, options.request_timeout,
+                                                    options.read_index);
 #ifdef STATEKV_BATCH_APPLY
         state_machine->limit = options.apply_batch;
 #endif
@@ -895,6 +942,9 @@ struct RaftNode::Impl {
         }
         install->attach(raft);
         worker = std::thread([this] { run(); });
+#ifdef STATEKV_BATCH_APPLY
+        if (options.read_index) read_worker = std::thread([this] { runReads(); });
+#endif
         return Status::Ok;
     }
 
@@ -971,6 +1021,17 @@ struct RaftNode::Impl {
     }
 
     SubmitOutcome trySubmit(std::string command, CommandService::Completion completion) {
+        bool read = false;
+#ifdef STATEKV_BATCH_APPLY
+        if (options.read_index) {
+            v4::Command decoded;
+            read = decoded.ParseFromString(command) && decoded.format_version() == kCommandFormatVersion &&
+                   decoded.op() == v4::Command::OP_GET && !decoded.key().empty() &&
+                   decoded.key().size() <= kMaxKeyBytes && decoded.value().empty() &&
+                   decoded.client_id().empty() && !decoded.request_id() &&
+                   !decoded.expected_revision();
+        }
+#endif
         std::lock_guard<std::mutex> lock(submit_mutex);
         if (closing || fatal.load(std::memory_order_acquire) || !raft) {
             return SubmitOutcome{Status::Unavailable, 0};
@@ -980,9 +1041,10 @@ struct RaftNode::Impl {
             return SubmitOutcome{Status::NotLeader,
                                  leader > 0 ? static_cast<std::uint32_t>(leader) : 0};
         }
-        const auto status = proposals->submit(std::move(command), std::move(completion));
+        const auto status = proposals->submit(std::move(command), std::move(completion), read);
 #ifdef STATEKV_TEST_SMALL_SEGMENTS
-        if (state_machine->batch_queue && status == Status::Ok)
+        if ((state_machine->batch_queue || options.read_index) &&
+            status == Status::Ok)
             std::fprintf(stderr, "probe_enqueued\n");
 #endif
         return {status, 0};
@@ -1037,6 +1099,119 @@ struct RaftNode::Impl {
             });
     }
 
+#if defined(STATEKV_TEST_SMALL_SEGMENTS) && defined(STATEKV_BATCH_APPLY)
+    bool tryReadIndexProbe(const ProposalQueue::Item& item) {
+        if (!readIndexProbeEnabled()) return false;
+        v4::Command command;
+        if (!command.ParseFromString(item.command) || command.op() != v4::Command::OP_GET ||
+            command.key() != "read-index-test") return false;
+        const auto round = raft->start_read_index();
+        using Phase = nuraft::raft_server::read_index_status;
+        Phase last = Phase::invalid;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(900);
+        while (round && std::chrono::steady_clock::now() < deadline) {
+            nuraft::ulong index = 0;
+            const auto phase = raft->check_read_index(round, index);
+            if (phase == Phase::ready) {
+                auto consumed = index;
+                if (raft->check_read_index(round, consumed) != Phase::invalid || consumed)
+                    throw std::logic_error("read index round was reusable");
+                proposals->finish(item.id, {Status::Ok, "read-index-test", index, 0});
+                return true;
+            }
+            if (phase == Phase::invalid) break;
+            if (phase != last) {
+                std::fprintf(stderr, "%s\n", phase == Phase::awaiting_apply
+                    ? "read_index_awaiting_apply" : "read_index_awaiting_quorum");
+                last = phase;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        proposals->finish(item.id, {round ? Status::Timeout : Status::Unavailable, {}, 0, 0});
+        return true;
+    }
+#endif
+
+#ifdef STATEKV_BATCH_APPLY
+    void readIndexBatch(const ProposalQueue::Item& first,
+                        const std::vector<ProposalQueue::Item>& extra) {
+        using Result = StatusOr<KVStateMachine::AppliedRead>;
+        using Clock = std::chrono::steady_clock;
+        std::vector<ProposalQueue::Attempt> ids;
+        std::vector<std::string> keys;
+        ids.reserve(1 + extra.size());
+        keys.reserve(1 + extra.size());
+        const auto add = [&](const ProposalQueue::Item& item) {
+            v4::Command read;
+            if (!read.ParseFromString(item.command)) throw std::logic_error("invalid indexed read");
+            ids.push_back(item.id);
+            keys.push_back(std::move(*read.mutable_key()));
+        };
+        add(first);
+        for (const auto& item : extra) add(item);
+        const auto deadline = (extra.empty() ? first : extra.back()).deadline;
+        const auto term = raft->get_term();
+        auto deliver = std::make_shared<std::promise<Result>>();
+        auto result = deliver->get_future();
+        const auto read = [bridge = std::weak_ptr<StateMachineBridge>(state_machine),
+                           deliver, keys = std::make_shared<const std::vector<std::string>>(std::move(keys))](Index index) {
+            const auto owner = bridge.lock();
+            deliver->set_value(owner ? owner->readAt(index, *keys) : Result(Status::Unavailable));
+        };
+        nuraft::ptr<const nuraft::raft_server::read_index_round> round;
+        while (!read_stopping.load() && !fatal.load() && Clock::now() < deadline) {
+            if (!raft->is_leader() || raft->get_term() != term) {
+                proposals->finishBatch(ids, Status::NotLeader);
+                return;
+            }
+            if (!round) {
+                round = raft->start_read_index(read);
+                if (!round) {
+                    // A newly elected leader may still need to commit its current-term entry.
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    continue;
+                }
+#ifdef STATEKV_TEST_SMALL_SEGMENTS
+                if (readIndexProbeEnabled()) std::fprintf(stderr, "read_index_rpc count=%zu\n", ids.size());
+#endif
+            }
+            // Wake on delivery. The bounded wait also notices stepdown and shutdown.
+            if (result.wait_until(std::min(deadline, Clock::now() + std::chrono::milliseconds(10))) !=
+                std::future_status::ready) continue;
+            auto view = result.get();
+            if (read_stopping.load() || fatal.load()) {
+                proposals->finishBatch(ids, Status::Unavailable);
+            } else if (!raft->is_leader() || raft->get_term() != term) {
+                proposals->finishBatch(ids, Status::NotLeader);
+            } else if (view.status() != Status::Ok) {
+                proposals->finishBatch(ids, view.status());
+            } else {
+                const auto& values = view.value().results;
+                if (values.size() != ids.size()) throw std::logic_error("read result count mismatch");
+                for (std::size_t i = 0; i < ids.size(); ++i) proposals->finish(ids[i], values[i]);
+            }
+            return;
+        }
+        proposals->finishBatch(ids, read_stopping.load() || fatal.load() ? Status::Unavailable
+                                                                        : Status::Timeout);
+    }
+
+    void runReads() {
+        ProposalQueue::Item first;
+        std::vector<ProposalQueue::Item> extra;
+        while (proposals->takeReads(first, extra)) {
+            try {
+                readIndexBatch(first, extra);
+            } catch (const std::exception&) {
+                fatal.store(true, std::memory_order_release);
+                proposals->finish(first.id, {Status::Unavailable, {}, 0, 0});
+                for (const auto& item : extra) proposals->finish(item.id, {Status::Unavailable, {}, 0, 0});
+                return;
+            }
+        }
+    }
+#endif
+
     void run() {
         ProposalQueue::Item item;
         std::vector<ProposalQueue::Item> extra;
@@ -1052,11 +1227,16 @@ struct RaftNode::Impl {
                 continue;
             }
             try {
+#if defined(STATEKV_TEST_SMALL_SEGMENTS) && defined(STATEKV_BATCH_APPLY)
+                if (tryReadIndexProbe(item)) continue;
+#endif
                 if (state_machine->batch_queue && tryGroupProposal(*raft, proposals, item, extra)) continue;
                 propose(item);
             } catch (const std::exception&) {
                 fatal.store(true, std::memory_order_release);
                 proposals->finish(item.id, {Status::Unavailable, {}, 0, 0});
+                for (const auto& next : extra)
+                    proposals->finish(next.id, {Status::Unavailable, {}, 0, 0});
                 return;
             }
         }
@@ -1075,9 +1255,15 @@ struct RaftNode::Impl {
             std::lock_guard<std::mutex> lock(submit_mutex);
             closing = true;
         }
+#ifdef STATEKV_BATCH_APPLY
+        read_stopping.store(true);
+#endif
         if (proposals) {
             proposals->close();
         }
+#ifdef STATEKV_BATCH_APPLY
+        if (read_worker.joinable()) read_worker.join();
+#endif
         if (worker.joinable()) {
             worker.join();
         }

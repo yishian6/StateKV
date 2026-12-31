@@ -49,6 +49,14 @@ if(STATEKV_BUILD_V4)
         if(NOT EXISTS "${STATEKV_DEPS}/nuraft-apply/include/libnuraft/follower_batch.hxx")
             message(FATAL_ERROR "Refresh the isolated NuRaft extension with bash patches/build_apply.sh")
         endif()
+        file(STRINGS "${STATEKV_DEPS}/nuraft-apply/include/libnuraft/raft_server.hxx"
+             statekv_read_index_api REGEX "start_read_index" LIMIT_COUNT 1)
+        if(NOT statekv_read_index_api)
+            message(FATAL_ERROR "Refresh the isolated NuRaft extension with bash patches/build_apply.sh")
+        endif()
+        # brpc/RocksDB also export the common install/include, which contains
+        # the ordinary NuRaft headers. Keep the extension headers first.
+        include_directories(BEFORE SYSTEM "${STATEKV_DEPS}/nuraft-apply/include")
         add_compile_definitions(STATEKV_BATCH_APPLY)
     endif()
     find_package(NuRaft CONFIG REQUIRED PATHS "${STATEKV_DEPS}" NO_DEFAULT_PATH)
