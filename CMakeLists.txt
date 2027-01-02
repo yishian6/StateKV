@@ -100,7 +100,12 @@ if(STATEKV_BUILD_V4)
 
     if(BUILD_TESTING)
         find_package(GTest REQUIRED MODULE)
-        statekv_check_prefix("${GTEST_INCLUDE_DIR}" "${GTEST_LIBRARY}" "${GTEST_MAIN_LIBRARY}")
+        # FindGTest 优先加载 GTestConfig.cmake，只有回退查找才设置旧版路径变量。
+        if(GTest_CONFIG)
+            statekv_check_prefix("${GTest_CONFIG}")
+        else()
+            statekv_check_prefix("${GTEST_INCLUDE_DIR}" "${GTEST_LIBRARY}" "${GTEST_MAIN_LIBRARY}")
+        endif()
         function(statekv_test target timeout)
             add_executable(${target} ${ARGN})
             target_include_directories(${target} PRIVATE ${PROJECT_SOURCE_DIR}/tests ${PROJECT_SOURCE_DIR}/src)
