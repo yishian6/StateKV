@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from local import compare
 from provenance import BUILD_FILES, check_build, check_round, complete, fingerprint, round_plan, stable_rounds
 from report import report
 from run import Cluster, host_wait_counters, save
@@ -24,6 +25,17 @@ class BenchGuards(unittest.TestCase):
             "some avg10=0.01 total=123\nfull avg10=0.00 total=4\n")
         self.assertEqual(host_wait_counters(self.root)["pressure_us"],
                          {"io_some": 123, "io_full": 4})
+
+    def test_local_delta_preserves_direction_and_zero_baseline(self):
+        data = {"apply-8": {"qps": 120, "batch_p99_us": 75, "sync_us_per_op": 1}}
+        old = {"apply-8": {"qps": 100, "batch_p99_us": 100, "sync_us_per_op": 0}}
+        report = compare(data, old)
+        self.assertIn("+20.00%", report)
+        self.assertIn("-25.00%", report)
+        self.assertIn("|sync_us_per_op|0|1.00|—|", report)
+        self.assertNotIn("%", compare(data, None))
+        with self.assertRaises(ValueError):
+            compare(data, {"wal-1": {}})
 
     def test_comparison_output_without_success(self):
         name = "fault-1-1"

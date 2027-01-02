@@ -78,3 +78,25 @@ done
 打包前检查工作区。包内 working-tree.patch 记录构建与测试目录下的已跟踪改动，并包含未跟踪的源码、构建脚本和补丁。
 
 上传 `build/dist/statekv-quick.tar.gz` 和同名 .sha256 文件。服务器无需编译。用法见 [快速对照](compare.md)。解压后运行 `bash run.sh put32 8` 可复核默认写入路径，不加载计数库。quick、apply 和 profile 从基线配置启动，仅用于分项诊断。
+
+## 本地快速回归
+
+先按本文开头的命令配置 Release 和基准依赖。在仓库根目录执行，输出目录必须是新目录。
+
+```bash
+export PYTHONPATH=.tools PATH="$PWD/.tools/bin:$PATH"
+python3 -B tests/bench/local.py build/local-perf/base
+python3 -B tests/bench/local.py build/local-perf/next --against build/local-perf/base
+# 可选，单独采样 Apply，需安装 gprof
+python3 -B tests/bench/local.py build/local-perf/profile --profile
+```
+
+每次限制在当前可用的前两个逻辑 CPU，先增量构建并运行核心专项，再串行运行以下测试。
+
+- Apply 每种批量预热 256 条、采样 1024 条，三轮取中位数。保留同步写、重启、前缀和重复请求校验。P99 为整批延迟。
+- WAL 每种合批上限提交 1024 条，重启后逐条比对。上限是配置值，实际合批参考 entries_sync。
+- 三节点共用一份 1500 键预填副本，分别执行 Put、Get、Mixed 各 8 并发，预热 2 秒、采样 6 秒。停机比对三副本，校验请求计数。短窗口只适合筛查明显回退。
+
+查看 report.md 和原始 CSV。变化按本轮相对基线计算，吞吐越高越好，延迟越低越好。比较要求主机、CPU、nice、输出设备、客户端、构建缓存和运行脚本匹配。保留 environment.json 与 working.diff 便于复核。失败时不生成可复用的 metrics.json。
+
+独立采样使用 build/local-gprof 和完整 Apply 负载。hotspots.txt 包含初始化、输入构造和重启阶段的 CPU 样本，无法衡量阻塞等待。刷盘等待参考普通构建的 sync_us_per_op。采样构建的吞吐不参与比较。
