@@ -21,19 +21,22 @@ public:
     using Attempt = std::uint64_t;
     struct Item {
         Attempt id;
-        std::string command;
+        std::string command;  // 写队列持有命令，ReadIndex 队列只持有已验证的 Key。
+        std::size_t wire_bytes;
         std::chrono::steady_clock::time_point deadline{};
     };
 
     ProposalQueue(ServiceOptions limits, std::chrono::milliseconds timeout,
                   bool separate_reads = false);
     ~ProposalQueue();
-    Status submit(std::string command, CommandService::Completion callback, bool read = false);
+    Status submit(std::string command, CommandService::Completion callback,
+                  std::string read_key = {});
     bool take(Item& item, std::vector<Item>* extra = nullptr);
     bool takeReads(Item& first, std::vector<Item>& extra);
     /// 仅供故障探针在取出首条后暂停消费者，再收集积压。
     std::vector<Item> drainAfter(const Item& first);
     void finish(Attempt id, const ApplyResult& result);
+    void finishReads(const std::vector<Attempt>& ids, const std::vector<ApplyResult>& results);
     /// 为已出队的请求绑定预提交位置。一个位置和一次尝试只能各绑定一次。
     [[nodiscard]] bool bind(Attempt id, Term term, Index index);
     /// 仅缓存对应位置的首次本地应用结果，不完成 RPC。
@@ -66,6 +69,7 @@ private:
     std::condition_variable available_;
     std::condition_variable reads_available_;
     std::condition_variable changed_;
+    bool timer_idle_ = false;
     bool closed_ = false;
     Attempt next_ = 1;
     std::size_t bytes_ = 0;

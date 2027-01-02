@@ -425,6 +425,21 @@ TEST(StateMachineTest, OpenRejectsMissingMetadataWhenDataExists) {
     EXPECT_EQ(opened.status(), Status::Corruption);
 }
 
+TEST(StateMachineTest, OverwriteRejectsDamagedValueWithoutAdvancing) {
+    TempDir dir;
+    auto machine = Open(dir.path());
+    ASSERT_EQ(Apply(*machine, 1, MakeCommand(Command::OP_PUT, "k", "old", "c", 1)).status, Status::Ok);
+    machine.reset();
+    std::unique_ptr<rocksdb::DB> raw;
+    ASSERT_TRUE(rocksdb::DB::Open(rocksdb::Options(), dir.path(), &raw).ok());
+    ASSERT_TRUE(raw->Put(rocksdb::WriteOptions(), "\x01k", "bad").ok());
+    raw.reset();
+    machine = Open(dir.path());
+    const auto put = Encode(MakeCommand(Command::OP_PUT, "k", "new", "c", 2));
+    EXPECT_EQ(machine->apply(2, put).status(), Status::Corruption);
+    EXPECT_EQ(machine->appliedIndex(), 1U);
+}
+
 TEST(StateMachineTest, RejectsOversizedFieldsBeforeApplying) {
     TempDir dir;
     auto machine = Open(dir.path());

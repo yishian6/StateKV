@@ -95,24 +95,25 @@ bool DecodeMeta(std::string_view bytes, Index& applied_index, std::uint64_t& cli
     return applied_index != 0 && bytes.substr(offset + prefix.size()) == identity;
 }
 
-std::string EncodeValue(const ValueEntry& entry) {
+std::string EncodeValue(std::string_view value, Index revision) {
     std::string out;
+    out.reserve(1 + sizeof(revision) + value.size());
     out.push_back(static_cast<char>(kRecordVersion));
-    appendLE<std::uint64_t>(out, entry.revision);
-    out.append(entry.value);
+    appendLE<std::uint64_t>(out, revision);
+    out.append(value);
     return out;
 }
 
-bool DecodeValue(std::string_view bytes, ValueEntry& entry) {
+bool DecodeValue(std::string_view bytes, Index& revision, std::string* value) {
     if (bytes.size() < 9 || bytes.size() - 9 > kMaxValueBytes ||
         static_cast<unsigned char>(bytes[0]) != kRecordVersion) {
         return false;
     }
     std::size_t offset = 1;
-    if (!readLE(bytes, offset, entry.revision) || entry.revision == 0) {
+    if (!readLE(bytes, offset, revision) || revision == 0) {
         return false;
     }
-    entry.value.assign(bytes.data() + offset, bytes.size() - offset);
+    if (value) value->assign(bytes.data() + offset, bytes.size() - offset);
     return true;
 }
 
@@ -194,13 +195,16 @@ Status ReadRaw(ReadView view, const std::string& key, std::string& bytes, bool& 
     return Status::Ok;
 }
 
-Status ReadValue(ReadView db, std::string_view key, ValueEntry& entry, bool& found) {
+// 写操作仍校验旧记录，避免覆盖损坏数据。只在 Get 时复制出值。
+Status ReadValue(ReadView db, const std::string& data_key, Index& revision, bool& found,
+                 std::string* value = nullptr) {
     std::string bytes;
-    const auto status = ReadRaw(db, DataKey(key), bytes, found);
+    const auto status = ReadRaw(db, data_key, bytes, found);
     if (status != Status::Ok || !found) {
         return status;
     }
-    return DecodeValue(bytes, entry) ? Status::Ok : Status::Corruption;
+    return DecodeValue(bytes, revision, value)
+        ? Status::Ok : Status::Corruption;
 }
 
 StatusOr<std::vector<ApplyResult>> ReadValues(rocksdb::DB& db,
@@ -225,7 +229,8 @@ StatusOr<std::vector<ApplyResult>> ReadValues(rocksdb::DB& db,
         }
         if (!statuses[i].ok()) return Result(storageFailure(statuses[i]));
         ValueEntry entry;
-        if (!DecodeValue({values[i].data(), values[i].size()}, entry) || entry.revision > boundary) {
+        if (!DecodeValue({values[i].data(), values[i].size()}, entry.revision, &entry.value) ||
+            entry.revision > boundary) {
             return Result(Status::Corruption);
         }
         results.push_back({Status::Ok, std::move(entry.value), entry.revision, 0});
@@ -245,30 +250,29 @@ Status ReadClientRecord(ReadView db, std::string_view client_id, ClientRecord& r
 
 Status ExecuteWrite(const statekv::v4::Command& command, Index index, ReadView db,
                     rocksdb::WriteBatchBase& batch, ApplyResult& result) {
-    ValueEntry existing;
+    const auto key = DataKey(command.key());
+    Index revision = 0;
     bool found = false;
-    const auto status = ReadValue(db, command.key(), existing, found);
+    const auto status = ReadValue(db, key, revision, found);
     if (status != Status::Ok) {
         return status;
     }
 
     // CAS 的版本 0 只匹配不存在的键。校验成功后与 Put 共用写入路径。
     if (command.op() == v4::Command::OP_CAS) {
-        const auto revision = found ? existing.revision : 0;
         if (command.expected_revision() != revision) {
             result = ApplyResult{Status::Conflict, {}, revision};
             return Status::Ok;
         }
     }
 
-    const auto key = DataKey(command.key());
     if (command.op() == v4::Command::OP_DELETE) {
         if (!found) {
             result.status = Status::NotFound;
             return Status::Ok;
         }
         if (!batch.Delete(key).ok()) return Status::Unavailable;
-    } else if (!batch.Put(key, EncodeValue({command.value(), index})).ok()) {
+    } else if (!batch.Put(key, EncodeValue(command.value(), index)).ok()) {
         return Status::Unavailable;
     }
     result = ApplyResult{Status::Ok, {}, index};
@@ -505,7 +509,7 @@ StatusOr<ApplyResult> StageCommand(ReadView view, rocksdb::WriteBatchBase& batch
     if (command.op() == Command::OP_GET) {
         ValueEntry entry;
         bool found = false;
-        const auto status = ReadValue(view, command.key(), entry, found);
+        const auto status = ReadValue(view, DataKey(command.key()), entry.revision, found, &entry.value);
         if (status != Status::Ok) return Result(status);
         if (!found) return Result(ApplyResult{Status::NotFound, {}, 0});
         return Result(ApplyResult{Status::Ok, std::move(entry.value), entry.revision});

@@ -1054,15 +1054,17 @@ struct RaftNode::Impl {
     }
 
     SubmitOutcome trySubmit(std::string command, CommandService::Completion completion) {
-        bool read = false;
+        std::string read_key;
 #ifdef STATEKV_BATCH_APPLY
         if (options.read_index) {
             v4::Command decoded;
-            read = decoded.ParseFromString(command) && decoded.format_version() == kCommandFormatVersion &&
+            const bool read = decoded.ParseFromString(command) &&
+                   decoded.format_version() == kCommandFormatVersion &&
                    decoded.op() == v4::Command::OP_GET && !decoded.key().empty() &&
                    decoded.key().size() <= kMaxKeyBytes && decoded.value().empty() &&
                    decoded.client_id().empty() && !decoded.request_id() &&
                    !decoded.expected_revision();
+            if (read) read_key = std::move(*decoded.mutable_key());
         }
 #endif
         std::lock_guard<std::mutex> lock(submit_mutex);
@@ -1074,7 +1076,8 @@ struct RaftNode::Impl {
             return SubmitOutcome{Status::NotLeader,
                                  leader > 0 ? static_cast<std::uint32_t>(leader) : 0};
         }
-        const auto status = proposals->submit(std::move(command), std::move(completion), read);
+        const auto status = proposals->submit(std::move(command), std::move(completion),
+                                              std::move(read_key));
         hooks::submitted(state_machine->batch_queue || options.read_index, status);
         return {status, 0};
     }
@@ -1129,22 +1132,19 @@ struct RaftNode::Impl {
     }
 
 #ifdef STATEKV_BATCH_APPLY
-    void readIndexBatch(const ProposalQueue::Item& first,
-                        const std::vector<ProposalQueue::Item>& extra) {
+    void readIndexBatch(ProposalQueue::Item& first, std::vector<ProposalQueue::Item>& extra) {
         using Result = StatusOr<KVStateMachine::AppliedRead>;
         using Clock = std::chrono::steady_clock;
         std::vector<ProposalQueue::Attempt> ids;
         std::vector<std::string> keys;
         ids.reserve(1 + extra.size());
         keys.reserve(1 + extra.size());
-        const auto add = [&](const ProposalQueue::Item& item) {
-            v4::Command read;
-            if (!read.ParseFromString(item.command)) throw std::logic_error("invalid indexed read");
+        const auto add = [&](ProposalQueue::Item& item) {
             ids.push_back(item.id);
-            keys.push_back(std::move(*read.mutable_key()));
+            keys.push_back(std::move(item.command));
         };
         add(first);
-        for (const auto& item : extra) add(item);
+        for (auto& item : extra) add(item);
         const auto deadline = (extra.empty() ? first : extra.back()).deadline;
         const auto term = raft->get_term();
         auto deliver = std::make_shared<std::promise<Result>>();
@@ -1180,9 +1180,7 @@ struct RaftNode::Impl {
             } else if (view.status() != Status::Ok) {
                 proposals->finishBatch(ids, view.status());
             } else {
-                const auto& values = view.value().results;
-                if (values.size() != ids.size()) throw std::logic_error("read result count mismatch");
-                for (std::size_t i = 0; i < ids.size(); ++i) proposals->finish(ids[i], values[i]);
+                proposals->finishReads(ids, view.value().results);
             }
             return;
         }
