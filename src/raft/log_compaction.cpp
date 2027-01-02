@@ -1,6 +1,8 @@
 #include "log_compaction.h"
 
 #include <cstring>
+#include <endian.h>
+#include <string_view>
 #include <libnuraft/nuraft.hxx>
 #include <rocksdb/write_batch.h>
 #include "snapshot.pb.h"
@@ -11,11 +13,7 @@ using Result = StatusOr<SnapshotBoundary>;
 
 bool encode(const SnapshotBoundary& b, std::string& bytes) {
     v4::WalBoundary record;
-    record.set_index(b.index);
-    record.set_term(b.term);
-    record.set_config_index(b.config_index);
-    record.set_config(b.config);
-    record.set_prefix(b.prefix.data(), b.prefix.size());
+    b.writeTo(record);
     return record.SerializeToString(&bytes);
 }
 
@@ -51,17 +49,15 @@ StatusOr<SnapshotBoundary> loadLogBoundary(rocksdb::DB& meta, Index index, Term 
 bool advanceBoundary(SnapshotBoundary& b, Index index, Term term, std::uint16_t type,
                      const std::string& payload) {
     if (index != b.index + 1 || !term || term < b.term) return false;
-    std::string command;
+    std::string_view command(payload);
     if (type == nuraft::app_log) {
-        try {
-            auto data = nuraft::buffer::alloc(payload.size());
-            std::memcpy(data->data_begin(), payload.data(), payload.size());
-            nuraft::buffer_serializer serializer(*data);
-            command = serializer.get_str();
-            if (serializer.pos() != data->size()) return false;
-        } catch (const std::exception&) {
-            return false;
-        }
+        // NuRaft 默认 put_str 写入小端 uint32 长度和原始字节。扫描期间借用
+        // 当前 WAL 记录，仍要求长度精确匹配，拒绝截断和尾随数据。
+        std::uint32_t length;
+        if (command.size() < sizeof(length)) return false;
+        std::memcpy(&length, command.data(), sizeof(length));
+        command.remove_prefix(sizeof(length));
+        if (le32toh(length) != command.size()) return false;
     } else if (type == nuraft::conf) {
         b.config_index = index;
         b.config = payload;
@@ -70,8 +66,7 @@ bool advanceBoundary(SnapshotBoundary& b, Index index, Term term, std::uint16_t 
     }
     b.index = index;
     b.term = term;
-    return KVStateMachine::extendPrefix(b.prefix, index, term, type == nuraft::conf,
-                                        type == nuraft::conf ? payload : command);
+    return KVStateMachine::extendPrefix(b.prefix, index, term, type == nuraft::conf, command);
 }
 
 Status prepareLogCompaction(rocksdb::DB& meta, const SegmentedWal& wal, Index through,

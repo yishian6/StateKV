@@ -2,6 +2,8 @@
 #include "proposal_queue.h"
 
 #include <algorithm>
+#include <exception>
+#include <stdexcept>
 #include <utility>
 #include "statekv/kv/state_machine.h"
 #include "wal/segmented_wal.h"
@@ -15,9 +17,12 @@ ProposalQueue::ProposalQueue(ServiceOptions limits, std::chrono::milliseconds ti
 
 ProposalQueue::~ProposalQueue() { close(); }
 
-Status ProposalQueue::submit(std::string command, CommandService::Completion callback, bool read) {
+Status ProposalQueue::submit(std::string command, CommandService::Completion callback,
+                             std::string read_key) {
+    bool wake_timer = false;
+    bool wake_consumer = false;
     const auto size = command.size();
-    const bool queue_read = separate_reads_ && read;
+    const bool queue_read = separate_reads_ && !read_key.empty();
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (closed_ || next_ == 0) {
@@ -28,14 +33,19 @@ Status ProposalQueue::submit(std::string command, CommandService::Completion cal
         }
         const auto id = next_++;
         const auto deadline = Clock::now() + timeout_;
-        pending_.emplace(id, Pending{deadline, size, std::move(callback)});
+        // ID 在锁内递增，回绕后拒绝提交，因此新请求始终排在表尾。
+        pending_.emplace_hint(pending_.end(), id, Pending{deadline, size, std::move(callback)});
         auto& queue = queue_read ? reads_ : queue_;
-        queue.push_back(Item{id, std::move(command), deadline});
+        // 两条队列各有一个消费者，只有从空变为非空时才需要唤醒。
+        wake_consumer = queue.empty();
+        queue.push_back(Item{id, queue_read ? std::move(read_key) : std::move(command), size, deadline});
         trace::mark('Q', id, queue.size());
         bytes_ += size;
+        // 后入队的 deadline 不会更早，仅无定时任务时唤醒一次。
+        wake_timer = std::exchange(timer_idle_, false);
     }
-    (queue_read ? reads_available_ : available_).notify_one();
-    changed_.notify_one();
+    if (wake_consumer) (queue_read ? reads_available_ : available_).notify_one();
+    if (wake_timer) changed_.notify_one();
     return Status::Ok;
 }
 
@@ -81,17 +91,17 @@ std::vector<ProposalQueue::Item> ProposalQueue::drainAfter(const Item& first) {
 void ProposalQueue::drainLocked(std::deque<Item>& queue, const Item& first,
                                 std::vector<Item>& extra, std::size_t limit) {
     constexpr auto prefix = sizeof(std::uint32_t);
-    if (closed_ || queue.empty() || first.command.size() > SegmentedWal::kGroupBytes - prefix)
+    if (closed_ || queue.empty() || first.wire_bytes > SegmentedWal::kGroupBytes - prefix)
         return;
-    auto remaining = SegmentedWal::kGroupBytes - prefix - first.command.size();
+    auto remaining = SegmentedWal::kGroupBytes - prefix - first.wire_bytes;
     extra.reserve(std::min(queue.size(), limit - 1));
     while (!queue.empty() && extra.size() < limit - 1) {
         auto& next = queue.front();
-        if (remaining < prefix || next.command.size() > remaining - prefix) break;
+        if (remaining < prefix || next.wire_bytes > remaining - prefix) break;
         // 过期队首留给 take 统一完成，避免在锁内回调或越过队首。
         const auto it = pending_.find(next.id);
         if (it == pending_.end() || Clock::now() >= it->second.deadline) break;
-        remaining -= prefix + next.command.size();
+        remaining -= prefix + next.wire_bytes;
         extra.push_back(std::move(next));
         queue.pop_front();
     }
@@ -122,6 +132,37 @@ void ProposalQueue::recordApplied(Term term, Index index, const ApplyResult& res
 void ProposalQueue::finishBatch(const std::vector<Attempt>& ids, Status status) {
     const ApplyResult fallback{status == Status::Ok ? Status::Unavailable : status, {}, 0, 0};
     for (const auto id : ids) complete(id, fallback, status == Status::Ok);
+}
+
+void ProposalQueue::finishReads(const std::vector<Attempt>& ids,
+                                const std::vector<ApplyResult>& results) {
+    if (ids.size() != results.size()) throw std::logic_error("read result count mismatch");
+    // ReadIndex 不绑定日志位置。一次取走本批完成权，锁外按原顺序逐项检查超时。
+    std::vector<decltype(pending_)::node_type> ready;
+    ready.reserve(ids.size());
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto id : ids) {
+            auto entry = pending_.extract(id);
+            if (entry) bytes_ -= entry.mapped().bytes;
+            ready.push_back(std::move(entry));
+        }
+    }
+    std::exception_ptr failure;
+    const ApplyResult timeout{Status::Timeout, {}, 0, 0};
+    for (std::size_t i = 0; i < ready.size(); ++i) {
+        if (!ready[i]) continue;
+        auto& request = ready[i].mapped();
+        trace::mark('F', ids[i]);
+        if (!request.callback) continue;
+        try {
+            request.callback(Clock::now() >= request.deadline ? timeout : results[i]);
+        } catch (...) {
+            // 其余请求已从 pending_ 取出，先完成它们再交给读线程停止接入。
+            if (!failure) failure = std::current_exception();
+        }
+    }
+    if (failure) std::rethrow_exception(failure);
 }
 
 void ProposalQueue::finish(Attempt id, const ApplyResult& result) {
@@ -165,7 +206,9 @@ void ProposalQueue::expire() {
     while (!closed_) {
         auto it = pending_.upper_bound(last);
         if (it == pending_.end()) {
+            timer_idle_ = true;
             changed_.wait(lock);
+            timer_idle_ = false;
             continue;
         }
         const auto deadline = it->second.deadline;

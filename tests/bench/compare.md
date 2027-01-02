@@ -10,7 +10,9 @@ bash run.sh quick
 
 check 验证文件和运行库。smoke 默认两个逻辑 CPU，三组各采样 3 秒。quick 默认从允许集合选 8 个逻辑 CPU，优先不同物理核，固定亲和性，非独占，nice +10。可用第二个参数调整数量。按 Ctrl+C 中止，失败现场保留在 results 下。每次启动新建目录。
 
-quick 预填充 10 万键并核对三副本，逐轮复制基线。使用同一服务端对照默认双锁、单锁逐条和组提交。16 B 键、256 B 值，Put 并发 1/8/32，各预热 10 秒采样 80 秒。各组均加载包内计数库，调用原始同步函数。轮换运行顺序，单轮诊断不用于正式容量验收。
+`bash run.sh put32 8` 使用服务端默认配置，预填 10 万键，执行两轮 Put-32，每轮预热 30 秒、采样 120 秒。每轮停机后比对三副本。该模式不加载计数库，输出 report.md 和原始结果包。CPU 从当前亲和范围选择，需要固定 0–7 时用 `taskset -c 0-7 bash run.sh put32 8`。
+
+quick 预填充 10 万键并核对三副本，逐轮复制基线。使用同一服务端加 `--baseline` 对照双锁、单锁逐条和组提交。16 B 键、256 B 值，Put 并发 1/8/32，各预热 10 秒采样 80 秒。各组均加载包内计数库，调用原始同步函数。轮换运行顺序，单轮诊断不用于正式容量验收。
 
 每轮 sync.json 保存采样窗内初始主节点 WAL 同步次数及受理批大小分布。大小 1 表示单条。换主轮次不可用于比较。
 
@@ -30,7 +32,7 @@ cmake --build build/write-trace -j2
 bash tests/bench/package_compare.sh build/archives/m4/statekv-m46-recheck profile
 ```
 
-解压后运行 `bash run.sh profile-smoke 2` 仅用 Put-3 验证关联，或 `bash run.sh profile 8` 跑 Put-8、Put-32、Mixed-32（约八成 Get）。各跑一次关闭和开启采集的对照，默认逐条同步。每个节点的计数库最多分配 600 万条事件，约 192 MB，仅初始 Leader 记录。节点退出时保存 .events，若采集超限则该轮失败。可在包内执行 `python3 tests/bench/write_trace.py results/对应目录` 重算。
+解压后运行 `bash run.sh profile-smoke 2` 仅用 Put-3 验证关联，或 `bash run.sh profile 8` 跑 Put-8、Put-32、Mixed-32（约八成 Get）。各跑一次关闭和开启采集的对照，使用基线逐条同步。每个节点的计数库最多分配 600 万条事件，约 192 MB，仅初始 Leader 记录。节点退出时保存 .events，若采集超限则该轮失败。可在包内执行 `python3 tests/bench/write_trace.py results/对应目录` 重算。
 
 各 trace 轮的 stages.json 按入队时间选择请求，分 steady 和 snapshot（从入队到队列完成与主节点快照发布或回调区间重叠）。统计均值、P50、P95、P99、P99.9。时间单位为微秒，queue_depth 是入队后条数。混合负载的分段分布包含读写，客户端各自延迟见 summary.json。
 
@@ -61,16 +63,8 @@ qps 和 us_per_op 按命令计，batch_p99_us 是整批调用及结果检查时�
 
 ### 三节点批量应用对照
 
-在已安装原版依赖的 Linux x86-64 仓库根目录运行以下命令。扩展构建使用 NuRaft 3.0.0 源码副本，安装到 third_party/install/nuraft-apply。原库保持不变。依赖 Boost.Asio、Boost.System、patch 和 Ninja。
+默认 Release 扩展构建生成的 quick 包直接支持 `bash run.sh apply 8`。如需沿用 statekv-apply 包名，打包时仍可指定 apply。原版 NuRaft 构建不支持该模式。
 
-```bash
-bash patches/build_apply.sh
-cmake --preset release -B build/apply -DSTATEKV_BATCH_APPLY=ON -DSTATEKV_BUILD_M0=ON -DSTATEKV_BUILD_BENCH=ON
-cmake --build build/apply -j2
-ctest --test-dir build/apply --no-tests=error --output-on-failure
-bash tests/bench/package_compare.sh build/archives/m4/statekv-m46-recheck apply
-```
-
-在解压出的 statekv-apply 目录执行 bash run.sh apply 8。单个二进制依次轮换 --apply-batch 1、4、8、16 的次序，覆盖 Put-8、Put-32、Mixed-32。参数是上限，默认 1，不等待凑批。每轮 sync.json 的 applied 为采样窗内初始主节点成功应用的批大小与次数，不包含配置项。batches 仍指提案批次。应用对照表的合批占比按进入多条批次的业务日志数除以应用日志总数计算，均批大小含单条。仅在无换主时比较。每条件一次只能作为初筛。apply-smoke 2 仅用 Put-3 检查各档能否正常运行。
+单个二进制依次轮换 --apply-batch 1、4、8、16 的次序，覆盖 Put-8、Put-32、Mixed-32。对照组使用 --baseline，参数是上限，生产默认 8，不等待凑批。每轮 sync.json 的 applied 为采样窗内初始主节点成功应用的批大小与次数，不包含配置项。batches 仍指提案批次。应用对照表的合批占比按进入多条批次的业务日志数除以应用日志总数计算，均批大小含单条。仅在无换主时比较。每条件一次只能作为初筛。apply-smoke 2 仅用 Put-3 检查各档能否正常运行。
 
 NuRaft 仅从已提交且已预提交的连续业务日志取批，遇到配置项停止。批内同步写完成后按原索引分发结果，应用循环在批末更新进度并检查快照。暂停和自动快照检查最多后移至该批末尾。原版服务不支持此参数。不要对多条应用启用单条路径的 write_trace.py。

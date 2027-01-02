@@ -4,7 +4,7 @@ StateKV 是用 C++17 编写的强一致键值存储，在 Linux 上以固定三�
 
 例如，两台游戏服务器同时尝试接管同一个会话时，可以用同一份 `revision` 发起 CAS。只有先成功更新的一方能写入，另一方收到版本冲突后可以重新读取会话。
 
-- **一致性**。读写都经过 Raft 日志。写入由多数派确认、Leader 在本地应用后，客户端才会收到成功响应。一个节点离线时，其余两个节点可组成多数派。失去多数派后，读写都无法完成。
+- **一致性**。默认通过 ReadIndex 读取，写入经过 Raft 日志。写入由多数派确认、Leader 在本地应用后，客户端才会收到成功响应。一个节点离线时，其余两个节点可组成多数派。失去多数派后，读写都无法完成。
 - **重试**。状态机保存每个客户端最近一次已执行写请求的序号和结果。连接中断或 Leader 切换后，客户端可以用原请求重试。
 - **恢复**。节点使用分段 WAL 保存 Raft 日志，通过 RocksDB Checkpoint 生成快照。落后副本可安装快照，再复制剩余日志。
 
@@ -12,7 +12,9 @@ StateKV 是用 C++17 编写的强一致键值存储，在 Linux 上以固定三�
 
 需要 Linux、C++17 编译器、CMake 3.21+、Ninja、pkg-config、Python 3.8+ 和系统 OpenSSL 开发库（≥ 1.1.1）。
 
-先将以下依赖安装到同一前缀，默认为仓库下的 `third_party/install`。已验证的版本为 Protobuf 3.6.1（含 `protoc`）、brpc 1.18.0、NuRaft 3.0.0、RocksDB 10.6.2，默认构建还需要 GoogleTest。使用其他安装目录时，在配置命令末尾加上 `-DSTATEKV_DEPS=/绝对路径`。
+先将以下依赖安装到同一前缀，默认为仓库下的 `third_party/install`。已验证的版本为 Protobuf 3.6.1（含 `protoc`）、brpc 1.18.0、RocksDB 10.6.2，默认构建还需要 GoogleTest。使用其他安装目录时，在配置命令末尾加上 `-DSTATEKV_DEPS=/绝对路径`。
+
+将 [NuRaft 3.0.0](https://github.com/eBay/NuRaft) 源码解压到 `third_party/NuRaft-3.0.0`，并安装 Bash、GNU patch、Boost.Asio 和 Boost.System。首次配置会校验补丁涉及的上游文件，在临时副本上应用[扩展补丁](patches/)，用两个编译任务构建 NuRaft。依赖前缀需可写，扩展安装在独立子目录，原版安装保持不变。后续配置会复用相同源码、补丁和编译器的构建结果。
 
 ```bash
 cmake --preset release
@@ -67,7 +69,7 @@ cfg=config/cluster.textproto
 
 ## 停止与重启
 
-在节点终端按 Ctrl+C 正常停止。**仅在创建新集群时使用 `--init`**。重启时使用原配置、节点编号和数据目录，例如：
+在节点终端按 Ctrl+C 正常停止。**仅在创建新集群时使用 `--init`**。重启时使用原配置、节点编号和数据目录。以下示例重启节点 2。
 
 ```bash
 ./build/release/statekv-server --config config/cluster.textproto --node 2
@@ -79,9 +81,26 @@ cfg=config/cluster.textproto
 
 [brpc 接口](src/rpc/) 校验请求并放入有界队列。[NuRaft 适配层](src/raft/) 提交命令，通过[分段 WAL](src/wal/) 持久化日志。提交后，[状态机](src/kv/) 按日志顺序执行命令，用同一个 RocksDB WriteBatch 同步写入业务数据、去重结果和应用进度。
 
+### 默认读写策略
+
+三台节点使用相同配置，按上面的命令启动即可。下表列出默认构建的行为。
+
+| 功能 | 默认行为 |
+| --- | --- |
+| Leader 组提交 | 合并已排队的写入，每批最多 32 条、256 KiB。同段共享一次同步，跨段逐段同步。使用 NuRaft 单锁，慢刷盘可能影响心跳。 |
+| Follower 合批 | Leader 单次最多复制 32 条，Follower 合并同一请求中连续新增的 2–32 条业务日志，合计最多 256 KiB。持久化完成后才确认。冲突覆盖、配置变更和超限请求按原路径处理。 |
+| 批量应用 | 每批最多 8 条已提交业务日志，无需等待凑批。按顺序执行，整批同步持久化后返回结果。批次不跨越配置项。 |
+| ReadIndex | Leader 在本任期有已提交日志后，为一组 Get 获取新的多数派确认，等待本地应用到安全索引后读取。Get 不追加日志，每条请求独立超时。 |
+
 ### 快照与日志回收
 
-节点每推进 10,000 条日志触发一次自动快照，计数包含读请求和配置项。快照发布后保留边界前最近 5,000 条日志。例如快照索引为 20,000 时，可回收到 15,000。同步创建和校验快照期间，本节点后续请求的应用会等待。
+默认每推进约 10,000 条 Raft 日志触发一次快照。写命令和配置项占用日志索引，ReadIndex 读取不占用。快照覆盖的最后 5,000 条日志会保留给落后副本。例如快照索引为 20,000 时，最多回收到 15,000。
+
+每个节点同时只处理一个自动快照。应用线程创建 RocksDB Checkpoint 时会暂停后续应用。后台线程校验新旧快照、发布清单并准备日志回收。单段 WAL 可在后台预写保留日志，切换时补齐新增记录。跨段或日志代变化时回退到完整重写。关停会等待在途任务完成。
+
+安装快照后，活动数据库位于 `snapshots/gen-*/work`。下一次远端安装持久化完成、旧代发送结束后，节点才会回收带有效归属清单的旧工作库。旧版本遗留的无标记目录会保留，请勿手工删除正在使用的目录。
+
+每次在线安装成功会记录 `raft_install`。正常关停时，启用合批的节点会输出 `raft_follower`，包括交给合批接口的最大条数、成功批次和条数，以及因条数、字节、条目类型或索引不连续而回退的次数。
 
 需要手动生成本地快照时，先停止目标节点，保持另外两个节点在线，再执行：
 
@@ -91,49 +110,29 @@ cfg=config/cluster.textproto
 
 命令退出后按原配置重启节点。离线发布只创建快照，同一索引重复发布会返回冲突。以 `snapshots/MANIFEST` 为准，快照可能与业务库共享 SST 硬链接，请勿原地修改文件。
 
-### 自动快照
+## 调整参数和回退
 
-默认每推进约 10,000 条 Raft 日志创建一次快照，回收时保留快照边界前的 5,000 条日志。可以在节点启动时单独或组合使用以下参数。
-
-- `--snapshot-distance 50000` 将触发间隔调到约 50,000 条。可用范围为 5,001 到 2,147,483,647。较大间隔会占用更多 WAL 空间，并增加重启校验和单次回收的工作量。
-- `--async-snapshot` 让每个节点使用一个后台线程。应用线程仍在确定的索引创建 RocksDB Checkpoint，随后继续处理请求。后台校验文件、发布清单并准备 WAL 回收，最终切换仍在 NuRaft 回调内同步完成。一次只处理一份快照，关停时等待在途任务完成。若安装远端快照遇到正在发布的本地快照，Leader 需要重试。
-
-两个参数都不影响离线快照。移除参数并重启即可恢复默认间隔和同步执行方式。
-
-### 可选的 Leader 组提交
-
-默认逐条同步追加。在各节点启动参数中加入 `--group-commit`，Leader 会合并已排队的请求，每批最多 32 条、256 KiB。同段共享一次同步，跨段逐段同步。该模式使用 NuRaft 单锁，慢刷盘可能影响心跳和选主。是否有吞吐收益取决于队列积压和磁盘延迟，建议先在目标环境压测。
-
-### 可选的状态机批量应用
-
-如果并发写入时已提交的日志在等待应用，可以让状态机一次同步写入多条命令。这个选项作用于日志提交之后，独立于 Leader 的 `--group-commit`。批内命令按日志顺序执行，整批持久化成功后才逐条返回结果。没有积压时立即处理单条命令。
-
-此功能需要单独构建。将 NuRaft 3.0.0 源码放在 `third_party/NuRaft-3.0.0`，准备好 Boost.Asio、Boost.System、Ninja 和 `patch`。以下命令使用默认依赖目录，在源码副本上应用[扩展补丁](patches/nuraft-3.0.0-apply.patch)，保留原版安装。
+- `--apply-batch N` 可选 1、4、8、16，设为 1 时逐条应用。
+- `--snapshot-distance N` 允许 5,001 到 2,147,483,647。间隔越大，通常需要保留更多 WAL，单次回收工作量也会增加。该参数不影响离线快照。
+- 如需回退，请在程序名后第一个参数位置加 `--baseline`，恢复逐条写入、日志读和同步快照。随后可按需添加 `--group-commit`、`--apply-batch 8`、`--follower-batch`、`--read-index` 或 `--async-snapshot`。切换配置无需重新初始化数据目录。
 
 ```bash
-bash patches/build_apply.sh
-cmake --preset release -B build/apply -DSTATEKV_BATCH_APPLY=ON
-cmake --build build/apply -j2
-ctest --test-dir build/apply -R '^statekv_apply_' --no-tests=error --output-on-failure
+./build/release/statekv-server --baseline --config config/cluster.textproto --node 1
 ```
 
-用 `build/apply/statekv-server` 启动节点，并在原启动参数后加 `--apply-batch 8`。可选上限为 4、8、16 条。高并发下可对照 `--group-commit --apply-batch 8` 和 `--group-commit --apply-batch 16`。省略该参数或设为 `1` 即恢复逐条应用。批次不跨越配置项，自动快照在批末检查。建议先在目标环境[对比吞吐和尾延迟](tests/bench/compare.md#三节点批量应用对照)。
-
-### 可选的 Follower 批量持久化
-
-使用上面的隔离构建。已有旧版扩展的用户需要重新执行 `bash patches/build_apply.sh` 并重新构建服务端。启动节点时可加 `--follower-batch`，默认关闭。该开关仅在接收复制时生效，独立于 Leader 组提交与状态机批量应用。为便于换主，可在三个节点使用相同配置。
-
-[复制扩展](patches/nuraft-3.0.0-follower.patch)只合并同一 AppendEntries 请求内连续新增的 2–32 条业务日志，载荷合计最多 256 KiB。单条、重叠、冲突覆盖、配置变更和超限请求沿用原路径。同一段内共享一次数据同步，跨段逐段同步，整批持久化后才能确认。写入失败会停止节点，需排查存储故障并按正常流程恢复。磁盘格式不变，移除参数重启可恢复原路径。
-
-### 可选的 ReadIndex
-
-隔离构建可加 `--read-index`，用于固定三投票节点集群，默认关闭。已有隔离构建需要先重跑 `bash patches/build_apply.sh` 再编译服务端。Leader 将已排队的 Get 分组，在本任期有已提交日志时，为每组通过 AppendEntries 取得一次新的多数派确认。等本地状态机追到安全索引后，再批量读取 RocksDB。Get 不追加 WAL，也不推进应用索引。
-
-每条请求仍有独立超时。无多数派时读取失败，客户端可按原有规则重试。写请求仍走原有 Raft 路径。`--read-index` 可和组提交、批量 Apply 及 Follower 合批一起使用。移除参数并重启可恢复日志读，客户端协议和磁盘格式不变。
+如需链接已安装在依赖前缀中的原版 NuRaft 3.0.0，使用独立目录执行 `cmake --preset release -B build/vanilla -DSTATEKV_BATCH_APPLY=OFF` 和 `cmake --build build/vanilla -j2`。此构建默认使用基线配置，不支持批量应用、Follower 合批和 ReadIndex。
 
 ## 测试
 
-以下命令使用独立临时目录启动测试集群，无需手动启动服务。
+只验证状态机、Raft、WAL 和快照恢复时，可使用 `core` 预设。它需要上面的核心依赖和 GoogleTest，跳过 brpc、服务端、客户端和三节点 RPC 测试。构建目录为 `build/core`，与完整构建隔离。
+
+```bash
+cmake --preset core
+cmake --build --preset core
+ctest --preset core
+```
+
+完成 `release` 构建后，以下命令使用独立临时目录启动测试集群，无需手动启动服务。
 
 ```bash
 # 三节点读写、换主和重试

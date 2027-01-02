@@ -132,6 +132,14 @@ TEST(DiskLogSync, FollowerDeclinesUnsafeRangesAndRecoversOrderedBatch) {
         ASSERT_EQ(store.next_slot(), 1U);
         ASSERT_TRUE(store.append_follower_batch(1, {first, last}));
         EXPECT_FALSE(store.append_follower_batch(1, {first, last}));
+        const auto stats = store.followerStats();
+        EXPECT_EQ(stats.batches, 1U);
+        EXPECT_EQ(stats.records, 2U);
+        EXPECT_EQ(stats.max_entries, 33U);
+        EXPECT_EQ(stats.over_count, 1U);
+        EXPECT_EQ(stats.over_bytes, 1U);
+        EXPECT_EQ(stats.invalid, 2U);
+        EXPECT_EQ(stats.discontinuous, 2U);
     }
     statekv::DiskLogStore reopened(statekv::SegmentedWal::open(options).value());
     ASSERT_EQ(reopened.next_slot(), 3U);

@@ -9,13 +9,13 @@
 #include <iterator>
 #include <stdexcept>
 #include <vector>
+#include <string_view>
 
 namespace {
 using Machine = statekv::KVStateMachine;
 using Clock = std::chrono::steady_clock;
 using statekv::Status;
-constexpr size_t warm = 1024;
-constexpr size_t count = 16384;
+struct Workload { size_t warm, count; };
 thread_local uint64_t syncs = 0;
 thread_local uint64_t sync_ns = 0;
 
@@ -43,7 +43,8 @@ std::string command(size_t i) {
     return cmd.SerializeAsString();
 }
 
-void run(const std::string& path, size_t width, const Machine::Prefix& expected) {
+void run(const std::string& path, size_t width, const Machine::Prefix& expected, Workload workload) {
+    const auto [warm, count] = workload;
     auto db = openDb(path, false);
     std::vector<std::vector<Machine::Committed>> batches;
     for (size_t i = 0; i < warm + count; ++i) {
@@ -103,7 +104,10 @@ extern "C" int __wrap_fdatasync(int fd) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2 || !std::filesystem::create_directory(argv[1])) return 2;
+    const bool quick = argc == 3 && std::string_view(argv[2]) == "--quick";
+    if ((!quick && argc != 2) || !std::filesystem::create_directory(argv[1])) return 2;
+    const Workload workload = quick ? Workload{256, 1024} : Workload{1024, 16384};
+    const auto [warm, count] = workload;
     Machine::Prefix prefix{};
     for (size_t i = 0; i < warm + count; ++i) {
         check(Machine::extendPrefix(prefix, i + 1, 1, false, command(i)));
@@ -114,7 +118,7 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < std::size(widths); ++i) {
             const auto width = widths[(offset + i) % std::size(widths)];
             run(std::string(argv[1]) + "/" + std::to_string(offset) + "-" +
-                std::to_string(width), width, prefix);
+                std::to_string(width), width, prefix, workload);
         }
     }
 }

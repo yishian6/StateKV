@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <atomic>
 #include <future>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 #include "raft/group_proposal.h"
@@ -35,9 +36,9 @@ TEST(ProposalQueue, DrainOnlyTakesReadyPrefixAndRetainsQuota) {
 
 TEST(ProposalQueue, SeparateReadsShareQuotaAndLeaveWritesAvailable) {
     ProposalQueue queue({3, 12}, 5s, true);
-    ASSERT_EQ(queue.submit("r1", {}, true), Status::Ok);
+    ASSERT_EQ(queue.submit("get1", {}, "r1"), Status::Ok);
     ASSERT_EQ(queue.submit("w1", {}), Status::Ok);
-    ASSERT_EQ(queue.submit("r2", {}, true), Status::Ok);
+    ASSERT_EQ(queue.submit("get2", {}, "r2"), Status::Ok);
     EXPECT_EQ(queue.submit("extra", {}), Status::Busy);
     ProposalQueue::Item first;
     std::vector<ProposalQueue::Item> extra;
@@ -50,6 +51,71 @@ TEST(ProposalQueue, SeparateReadsShareQuotaAndLeaveWritesAvailable) {
     EXPECT_EQ(queue.submit("extra", {}), Status::Busy);
     queue.finish(extra.front().id, {});
     EXPECT_EQ(queue.submit("extra", {}), Status::Ok);
+}
+
+TEST(ProposalQueue, ReadBatchReleasesWireBudgetBeforeCallbacksAndIgnoresLateResults) {
+    std::vector<std::string> received;
+    ProposalQueue queue({4, 8}, 5s, true);
+    auto callback = [&](const ApplyResult& result) {
+        received.push_back(result.value);
+        if (received.size() == 1) {
+            EXPECT_EQ(queue.submit("12345678", {}), Status::Ok);
+        }
+    };
+    ASSERT_EQ(queue.submit("get1", callback, "a"), Status::Ok);
+    ASSERT_EQ(queue.submit("get2", callback, "b"), Status::Ok);
+    EXPECT_EQ(queue.submit("x", {}), Status::Busy);
+    ProposalQueue::Item first;
+    std::vector<ProposalQueue::Item> extra;
+    ASSERT_TRUE(queue.takeReads(first, extra));
+    ASSERT_EQ(extra.size(), 1U);
+    const std::vector<ProposalQueue::Attempt> ids{first.id, extra.front().id};
+    const std::vector<ApplyResult> results{{Status::Ok, "one", 1}, {Status::Ok, "two", 2}};
+    queue.finishReads(ids, results);
+    queue.close();
+    queue.finishReads(ids, results);
+    EXPECT_EQ(received, (std::vector<std::string>{"one", "two"}));
+}
+
+TEST(ProposalQueue, ThrowingReadCallbackStillCompletesRemainingBatchOnce) {
+    int calls = 0;
+    ProposalQueue queue({2, 8}, 5s, true);
+    ASSERT_EQ(queue.submit("get1", [&](const auto&) {
+        ++calls;
+        throw std::runtime_error("callback");
+    }, "a"), Status::Ok);
+    ASSERT_EQ(queue.submit("get2", [&](const auto& result) {
+        ++calls;
+        EXPECT_EQ(result.value, "second");
+    }, "b"), Status::Ok);
+    ProposalQueue::Item first;
+    std::vector<ProposalQueue::Item> extra;
+    ASSERT_TRUE(queue.takeReads(first, extra));
+    ASSERT_EQ(extra.size(), 1U);
+    const std::vector<ProposalQueue::Attempt> ids{first.id, extra.front().id};
+    const std::vector<ApplyResult> results{{Status::Ok, "first", 1}, {Status::Ok, "second", 2}};
+    EXPECT_THROW(queue.finishReads(ids, results), std::runtime_error);
+    queue.finishReads(ids, results);
+    EXPECT_EQ(calls, 2);
+    EXPECT_EQ(queue.submit("12345678", {}), Status::Ok);
+}
+
+TEST(ProposalQueue, ExpiredReadDoesNotShiftLaterResults) {
+    std::promise<Status> expired;
+    std::string received;
+    ProposalQueue queue({2, 8}, 200ms, true);
+    auto done = expired.get_future();
+    ASSERT_EQ(queue.submit("get1", [&](const auto& r) { expired.set_value(r.status); }, "a"), Status::Ok);
+    ProposalQueue::Item first, second;
+    std::vector<ProposalQueue::Item> extra;
+    ASSERT_TRUE(queue.takeReads(first, extra));
+    ASSERT_EQ(done.wait_for(3s), std::future_status::ready);
+    EXPECT_EQ(done.get(), Status::Timeout);
+    ASSERT_EQ(queue.submit("get2", [&](const auto& r) { received = r.value; }, "b"), Status::Ok);
+    ASSERT_TRUE(queue.takeReads(second, extra));
+    queue.finishReads({first.id, second.id}, {{Status::Ok, "late", 1}, {Status::Ok, "second", 2}});
+    EXPECT_EQ(received, "second");
+    EXPECT_EQ(queue.submit("12345678", {}), Status::Ok);
 }
 
 TEST(ProposalQueue, DrainCountsEveryLengthPrefixAndNeverSkipsOversize) {
@@ -107,6 +173,23 @@ TEST(ProposalQueue, TimeoutDoesNotReleaseQuotaOrCompleteRetry) {
     EXPECT_EQ(calls.load(), 1);
     queue.finish(retry.id, {Status::Conflict, {}, 1, 0});
     EXPECT_EQ(calls.load(), 2);
+}
+
+TEST(ProposalQueue, TimerRearmsWhileExpiredProposalStillHoldsQuota) {
+    std::promise<Status> first, second;
+    ProposalQueue queue({2, 10}, 100ms, true);
+    ASSERT_EQ(queue.submit("write", [&](const ApplyResult& r) { first.set_value(r.status); }), Status::Ok);
+    ProposalQueue::Item item;
+    ASSERT_TRUE(queue.take(item));
+    auto wait = first.get_future();
+    ASSERT_EQ(wait.wait_for(3s), std::future_status::ready);
+    EXPECT_EQ(wait.get(), Status::Timeout);
+    ASSERT_EQ(queue.submit("read", [&](const ApplyResult& r) { second.set_value(r.status); }, "k"),
+              Status::Ok);
+    wait = second.get_future();
+    ASSERT_EQ(wait.wait_for(3s), std::future_status::ready);
+    EXPECT_EQ(wait.get(), Status::Timeout);
+    queue.finish(item.id, {});
 }
 
 TEST(ProposalQueue, UnsubmittedTimeoutCancelsAndRestoresBudget) {

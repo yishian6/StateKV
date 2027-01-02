@@ -6,7 +6,7 @@ import statistics
 from collections import defaultdict
 from pathlib import Path
 
-from provenance import check_round, stable_rounds
+from provenance import check_round, round_plan, stable_rounds
 
 
 def load(path):
@@ -63,6 +63,8 @@ def span(values):
 def report(root):
     env = load(root/"environment.json")
     smoke = env["smoke"]
+    put32 = env.get("put32", False)
+    expected = {name for name, _, _ in round_plan(smoke, put32)}
     groups = defaultdict(list)
     faults = []
     table = []
@@ -73,7 +75,10 @@ def report(root):
     for run in sorted(root.iterdir()):
         if not run.is_dir() or run.name.count("-") != 2:
             continue
-        check_round(run, env.get("sha256"), stable)
+        applied = check_round(run, env.get("sha256"), stable,
+                              require_replicas=put32 or env.get("verify_replicas", False))
+        require(run.name in expected, f"unexpected round: {run.name}")
+        expected.remove(run.name)
         s = audit(run)
         key, _ = run.name.rsplit("-",1)
         if key == "fault-1":
@@ -82,10 +87,8 @@ def report(root):
                 return f'{(int(ev[name])-int(ev["kill_us"]))/1000:.1f}' if ev[name] else '超出观测期'
             verified = load(run/"verification/summary.json")
             require(verified["completed_ok"] == int(ev["confirmed"]) == s["put_ok"]["count"], run)
-            applied = [r.split("applied=")[1] for r in (run/"replicas.txt").read_text().splitlines()]
-            require(len(applied)==3 and len(set(applied))==1, run)
             faults.append(f'|{run.name}|{ev["victim"]}|{ev["baseline"]}|{delta("observed_us")}|{delta("write_us")}|'
-                          f'{delta("stable_us")}|{s["failed"]}|{s["unknown"]}|{ev["confirmed"]}|{ev["lost"]}|{applied[0]}|')
+                          f'{delta("stable_us")}|{s["failed"]}|{s["unknown"]}|{ev["confirmed"]}|{ev["lost"]}|{applied}|')
         else:
             s["cpu"],s["rss"],s["written"] = resources(run,s,env["ticks"])
             groups[key].append(s)
@@ -96,16 +99,14 @@ def report(root):
             if z["count"]:
                 table.append(f'|{run.name}|{tag}|{z["count"]}|' +
                              '|'.join(f'{z[k]/1000:.3f}' for k in ("p50","p95","p99","p999"))+'|')
-    expected = {"mixed-8"} if smoke else {f"{op}-{n}" for op in ("get","put") for n in (1,8,32)} | {"mixed-32"}
-    require(set(groups) == expected and all(len(g) == (1 if smoke else 3) for g in groups.values()),
-            "missing throughput rounds")
-    require(len(faults) == (1 if smoke else 5), "missing fault rounds")
-    lines = ["# StateKV 三节点短跑检查" if smoke else "# StateKV M4.6 同步三节点基线", "",
-             f'基于 `{env["commit"][:10]}` 和随附工作区差异。Linux {env["kernel"]}，'
+    require(not expected, f"missing rounds: {sorted(expected)}")
+    title = "短跑检查" if smoke else (" Put-32 专项" if put32 else "默认配置压测")
+    lines = [f"# StateKV 三节点{title}", "",
+             f'基于 `{env["commit"][:10]}` 。Linux {env["kernel"]}，'
              f'{env["fs"].strip()}，三进程共用设备，回环网络。仅代表本机环境。', "",
              "短跑只检查链路，不用于容量结论。" if smoke else
              "Release -O2。每轮从同一份 10 万键停机副本启动。键 16 B，值 256 B，种子 42。预热 30 秒，采样 120 秒。"
-             "混合负载约 80% 日志读。闭环发压，单次逻辑请求预算 2 秒，最多重试两次。", "",
+             "闭环发压，单次逻辑请求预算 2 秒，最多重试两次。", "",
              "## 稳态吞吐与尾延迟", "",
              "各项为轮次中位数及范围。P99 单位为毫秒，按成功操作计算。CPU 为三台服务进程合计，单核为 100%。"
              "RSS 为三进程均值之和。写出量来自进程 IO 计数。", "",
@@ -119,13 +120,14 @@ def report(root):
         for k in ("cpu","rss","written"):
             cells.append(span([s[k] for s in group]) if all(s[k] != "—" for s in group) else "—")
         lines.append("|"+key+"|"+"|".join(cells)+"|")
-    lines += ["", "## 杀主恢复", "",
-              "时间单位为毫秒，起点为控制进程发出 SIGKILL。观察到新主包含探测间隔，可能晚于首次写成功。"
-              "稳定恢复取连续 5 秒每秒成功数达到故障前基准的 90% 且超时率低于 1% 的首个完整窗口起点。"
-              "结果未知的写不计作已确认丢失。重启后对已确认写逐键读回值及版本，并离线比对三副本。", "",
-              "|轮次|被杀节点|故障前 QPS|观察新主|首次写成功|稳定恢复|失败|未知|核对数|丢失|最终索引|",
-              "|---|---|---|---|---|---|---|---|---|---|---|", *faults,
-              "", "## 每轮计数", "",
+    if faults:
+        lines += ["", "## 杀主恢复", "",
+                  "时间单位为毫秒，起点为控制进程发出 SIGKILL。观察到新主包含探测间隔，可能晚于首次写成功。"
+                  "稳定恢复取连续 5 秒每秒成功数达到故障前基准的 90% 且超时率低于 1% 的首个完整窗口起点。"
+                  "结果未知的写不计作已确认丢失。重启后对已确认写逐键读回值及版本，并离线比对三副本。", "",
+                  "|轮次|被杀节点|故障前 QPS|观察新主|首次写成功|稳定恢复|失败|未知|核对数|丢失|最终索引|",
+                  "|---|---|---|---|---|---|---|---|---|---|---|", *faults]
+    lines += ["", "## 每轮计数", "",
               "成功 QPS 按窗口内完成计。终态按窗口内发起计，含排空。因此两种口径的成功数可能不同。", "",
               "|轮次|发起|窗口成功|QPS|失败|终态超时|未知|重试|重定向|BUSY|RPC 超时|",
               "|---|---|---|---|---|---|---|---|---|---|---|", *details,

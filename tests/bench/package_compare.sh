@@ -4,13 +4,14 @@ deps=${1:-build/archives/m4/statekv-m46-recheck}
 mode=${2:-quick}
 (( $# <= 2 )) || { echo "用法：$0 [依赖包目录] [quick|profile|apply]" >&2; exit 2; }
 case "$mode" in
-  quick) build=build/release;;
-  profile) build=build/write-trace; flag=STATEKV_WRITE_TRACE;;
-  apply) build=build/apply; flag=STATEKV_BATCH_APPLY;;
+  quick|apply) build=build/release;;
+  profile) build=build/write-trace;;
   *) echo "未知打包模式 $mode" >&2; exit 2;;
 esac
-if [[ $mode != quick ]]; then
-  grep -Fxq "$flag:BOOL=ON" "$build/CMakeCache.txt"
+if [[ $mode == apply ]]; then
+  grep -Fxq 'STATEKV_BATCH_APPLY:BOOL=ON' "$build/CMakeCache.txt"
+elif [[ $mode == profile ]]; then
+  grep -Fxq 'STATEKV_WRITE_TRACE:BOOL=ON' "$build/CMakeCache.txt"
 fi
 (cd "$deps" && sha256sum --quiet -c SHA256SUMS)
 base=statekv-$mode
@@ -34,20 +35,18 @@ cp tests/bench/compare.sh "$out/run.sh"
 cp tests/bench/wal_sync_counter.c "$out/"
 gcc -O2 -Wall -Werror -shared -fPIC "$out/wal_sync_counter.c" -o "$out/lib/count.so" -ldl
 git rev-parse HEAD > "$out/REVISION"
-sources=(CMakeLists.txt src apps include patches tests/bench tests/cluster tests/m0 tests/unit)
-if [[ -n $(git ls-files --others --exclude-standard -- "${sources[@]}") ]]; then
-  echo "源码目录含未跟踪文件，working-tree.patch 不包含这些文件" | tee -a "$out/REVISION" >&2
-fi
-if ! git diff --quiet HEAD -- "${sources[@]}"; then
-  git diff HEAD -- "${sources[@]}" > "$out/working-tree.patch"
+PYTHONPATH=tests/bench python3 -B - "$out/working-tree.patch" <<'PYDIFF'
+import sys
+from pathlib import Path
+from provenance import write_source_diff
+write_source_diff(Path(sys.argv[1]))
+PYDIFF
+if [[ -s "$out/working-tree.patch" ]]; then
   echo "Includes working-tree.patch" >> "$out/REVISION"
 fi
-if [[ $mode != quick ]]; then
-  echo "$flag=ON" >> "$out/REVISION"
+grep -E '^STATEKV_(BATCH_APPLY|WRITE_TRACE):BOOL=' "$build/CMakeCache.txt" | sed 's/:BOOL=/=/' >> "$out/REVISION"
+if [[ $mode == profile ]]; then
   cp src/common/write_trace.h "$out/"
-fi
-if [[ $mode == apply ]]; then
-  cp -r patches "$out/"
 fi
 cp tests/bench/compare.md "$out/README.md"
 (cd "$out" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum >SHA256SUMS)

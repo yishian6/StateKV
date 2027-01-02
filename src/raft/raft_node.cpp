@@ -19,6 +19,7 @@
 #include <functional>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -46,12 +47,7 @@ extern "C" void statekv_count_apply(std::size_t) __attribute__((weak));
 #include <filesystem>
 #include "proposal_queue.h"
 #include "group_proposal.h"
-#ifdef STATEKV_TEST_SMALL_SEGMENTS
-#include "batch_probe.h"
-#ifdef STATEKV_BATCH_APPLY
-#include "read_index_probe.h"
-#endif
-#endif
+#include "execution_hooks.h"
 #include "statekv/kv/state_machine.h"
 
 namespace statekv {
@@ -59,58 +55,36 @@ namespace {
 
 constexpr std::uint32_t kApplyReplyFormatVersion = 1;
 
-statekv::v4::ApplyReply::Status toProtoStatus(Status status) {
-    switch (status) {
-        case Status::Ok:
-            return statekv::v4::ApplyReply::OK;
-        case Status::NotFound:
-            return statekv::v4::ApplyReply::NOT_FOUND;
-        case Status::Conflict:
-            return statekv::v4::ApplyReply::CONFLICT;
-        case Status::NotLeader:
-            return statekv::v4::ApplyReply::NOT_LEADER;
-        case Status::Timeout:
-            return statekv::v4::ApplyReply::TIMEOUT;
-        case Status::Busy:
-            return statekv::v4::ApplyReply::BUSY;
-        case Status::InvalidRequest:
-            return statekv::v4::ApplyReply::INVALID_REQUEST;
-        case Status::Unavailable:
-            return statekv::v4::ApplyReply::UNAVAILABLE;
-        case Status::StaleRequest:
-            return statekv::v4::ApplyReply::STALE_REQUEST;
-        case Status::Corruption:
-            return statekv::v4::ApplyReply::CORRUPTION;
+// 内部状态与协议枚举独立演进，双向转换共用同一份映射。
+struct ReplyStatus {
+    Status local;
+    v4::ApplyReply::Status wire;
+};
+constexpr ReplyStatus kReplyStatuses[] = {
+    {Status::Ok, v4::ApplyReply::OK},
+    {Status::NotFound, v4::ApplyReply::NOT_FOUND},
+    {Status::Conflict, v4::ApplyReply::CONFLICT},
+    {Status::NotLeader, v4::ApplyReply::NOT_LEADER},
+    {Status::Timeout, v4::ApplyReply::TIMEOUT},
+    {Status::Busy, v4::ApplyReply::BUSY},
+    {Status::InvalidRequest, v4::ApplyReply::INVALID_REQUEST},
+    {Status::Unavailable, v4::ApplyReply::UNAVAILABLE},
+    {Status::StaleRequest, v4::ApplyReply::STALE_REQUEST},
+    {Status::Corruption, v4::ApplyReply::CORRUPTION},
+};
+
+v4::ApplyReply::Status toProtoStatus(Status status) {
+    for (const auto& entry : kReplyStatuses) {
+        if (entry.local == status) return entry.wire;
     }
-    return statekv::v4::ApplyReply::UNAVAILABLE;
+    return v4::ApplyReply::UNAVAILABLE;
 }
 
-Status fromProtoStatus(statekv::v4::ApplyReply::Status status) {
-    switch (status) {
-        case statekv::v4::ApplyReply::OK:
-            return Status::Ok;
-        case statekv::v4::ApplyReply::NOT_FOUND:
-            return Status::NotFound;
-        case statekv::v4::ApplyReply::CONFLICT:
-            return Status::Conflict;
-        case statekv::v4::ApplyReply::NOT_LEADER:
-            return Status::NotLeader;
-        case statekv::v4::ApplyReply::TIMEOUT:
-            return Status::Timeout;
-        case statekv::v4::ApplyReply::BUSY:
-            return Status::Busy;
-        case statekv::v4::ApplyReply::INVALID_REQUEST:
-            return Status::InvalidRequest;
-        case statekv::v4::ApplyReply::UNAVAILABLE:
-            return Status::Unavailable;
-        case statekv::v4::ApplyReply::STALE_REQUEST:
-            return Status::StaleRequest;
-        case statekv::v4::ApplyReply::CORRUPTION:
-            return Status::Corruption;
-        case statekv::v4::ApplyReply::STATUS_UNSPECIFIED:
-        default:
-            return Status::Unavailable;
+Status fromProtoStatus(v4::ApplyReply::Status status) {
+    for (const auto& entry : kReplyStatuses) {
+        if (entry.wire == status) return entry.local;
     }
+    return Status::Unavailable;
 }
 
 nuraft::ptr<nuraft::buffer> encodeApplyResult(const ApplyResult& result) {
@@ -120,27 +94,21 @@ nuraft::ptr<nuraft::buffer> encodeApplyResult(const ApplyResult& result) {
     reply.set_value(result.value);
     reply.set_revision(result.revision);
     reply.set_leader_hint(result.leader_hint);
-    std::string bytes;
-    if (!reply.SerializeToString(&bytes)) {
-        return nullptr;
-    }
-    auto buffer = nuraft::buffer::alloc(bytes.size());
-    if (!buffer) {
-        return nullptr;
-    }
-    std::memcpy(buffer->data(), bytes.data(), bytes.size());
+    const auto size = reply.ByteSizeLong();
+    if (size > std::numeric_limits<int>::max()) return nullptr;
+    auto buffer = nuraft::buffer::alloc(size);
+    if (!buffer || !reply.SerializeToArray(buffer->data(), static_cast<int>(size))) return nullptr;
     buffer->pos(0);
     return buffer;
 }
 
 bool decodeApplyResult(const nuraft::buffer& buffer, ApplyResult& result) {
-    const std::string bytes(reinterpret_cast<const char*>(buffer.data()), buffer.size());
+    if (buffer.size() > std::numeric_limits<int>::max()) return false;
     statekv::v4::ApplyReply reply;
-    if (!reply.ParseFromString(bytes) || reply.format_version() != kApplyReplyFormatVersion) {
-        return false;
-    }
+    if (!reply.ParseFromArray(buffer.data(), static_cast<int>(buffer.size())) ||
+        reply.format_version() != kApplyReplyFormatVersion) return false;
     result.status = fromProtoStatus(reply.status());
-    result.value = reply.value();
+    result.value = std::move(*reply.mutable_value());
     result.revision = reply.revision();
     result.leader_hint = reply.leader_hint();
     return true;
@@ -319,31 +287,7 @@ public:
 
     nuraft::cb_func::ReturnCode event(nuraft::cb_func::Type type, nuraft::cb_func::Param* param) {
         using Callback = nuraft::cb_func;
-#if defined(STATEKV_TEST_SMALL_SEGMENTS) && defined(STATEKV_BATCH_APPLY)
-        if (readIndexProbeEnabled()) {
-            if (type == Callback::ProcessReq) {
-                auto& request = *static_cast<nuraft::req_msg*>(param->ctx);
-                if (request.get_type() != nuraft::msg_type::client_request &&
-                    readIndexProbeFlag(".index-isolate")) return Callback::ReturnNull;
-                if (request.get_type() == nuraft::msg_type::append_entries_request &&
-                    request.log_entries().empty()) pauseReadIndexProbe(".index-response");
-            }
-            if (type == Callback::RequestAppendEntries &&
-                (readIndexProbeFlag(".index-block") || readIndexProbeFlag(".index-isolate")))
-                return Callback::ReturnNull;
-            if (type == Callback::GotAppendEntryRespFromPeer && readIndexProbeFlag(".index-block"))
-                std::fprintf(stderr, "read_index_previous_reply peer=%d\n", param->peerId);
-        }
-#endif
-#ifdef STATEKV_TEST_SMALL_SEGMENTS
-        if (type == Callback::HeartBeat) {
-            const auto* mode = std::getenv("SKV_BATCH_FAULT");
-            if (mode && (std::string_view(mode) == "group_slow" ||
-                         std::string_view(mode) == "batch_slow" ||
-                         std::string_view(mode) == "single_slow"))
-                std::fprintf(stderr, "probe_heartbeat\n");
-        }
-#endif
+        if (hooks::dropEvent(type, param)) return Callback::ReturnNull;
         if (type == Callback::BecomeLeader || type == Callback::BecomeFollower) {
             const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -548,21 +492,11 @@ public:
             log->get_buf().pos(0);
             if (!decodeCommand(log->get_buf(), entries.back().bytes)) return fail();
         }
-#ifdef STATEKV_TEST_SMALL_SEGMENTS
-        if (readIndexProbeEnabled()) pauseReadIndexProbe(".index-apply");
-#endif
+        hooks::beforeApply();
         auto results = machine_.applyBatch(entries);
         if (results.status() != Status::Ok || fatal_.load() ||
             results.value().size() != entries.size()) return fail();
-#ifdef STATEKV_TEST_SMALL_SEGMENTS
-        std::fprintf(stderr, "apply_probe first=%llu count=%zu\n",
-                     static_cast<unsigned long long>(first), entries.size());
-        const char* fault = std::getenv("SKV_BATCH_FAULT");
-        if (fault && std::string_view(fault) == "batch_apply_crash" && std::getenv("SKV_TRIGGER") &&
-            std::rename((std::string(std::getenv("SKV_TRIGGER")) + ".hit").c_str(),
-                        (std::string(std::getenv("SKV_TRIGGER")) + ".crashed").c_str()) == 0)
-            std::_Exit(87);
-#endif
+        hooks::applied(first, entries.size());
         if (statekv_count_apply) statekv_count_apply(entries.size());
         prepared_ = std::move(results).value();
         next_result_ = first;
@@ -604,9 +538,7 @@ public:
 #endif
         trace::mark('I', log_idx);
         const auto term = store_->term_at(log_idx);
-#if defined(STATEKV_TEST_SMALL_SEGMENTS) && defined(STATEKV_BATCH_APPLY)
-        if (readIndexProbeEnabled()) pauseReadIndexProbe(".index-apply");
-#endif
+        hooks::beforeApply();
         auto applied = machine_.apply(log_idx, command, term);
         if (applied.status() != Status::Ok) {
             fatal_.store(true, std::memory_order_release);
@@ -638,12 +570,20 @@ public:
     bool apply_snapshot(nuraft::snapshot& s) override {
         auto sender = install_->activate(s);
         if (sender.status() != Status::Ok) return false;
-        setSnapshot(nuraft::cs_new<nuraft::snapshot>(s.get_last_log_idx(), s.get_last_log_term(),
-                                                     s.get_last_config()), std::move(sender).value());
+        source_.installed(nuraft::cs_new<nuraft::snapshot>(s.get_last_log_idx(), s.get_last_log_term(),
+                                                           s.get_last_config()), std::move(sender).value());
+        std::fprintf(stderr, "raft_install node=%u index=%llu count=%llu\n", install_->nodeId(),
+                     static_cast<unsigned long long>(s.get_last_log_idx()), ++install_count_);
+        if (source_.collect(install_->snapshots()) != Status::Ok)
+            std::cerr << "snapshot cleanup deferred after install" << std::endl;
         return true;
     }
 
     nuraft::ptr<nuraft::snapshot> last_snapshot() override { return source_.latest(); }
+
+    void restoreWork(const std::string& generation, const std::string& latest) {
+        source_.restoreWork(generation, latest);
+    }
 
     void setSnapshot(nuraft::ptr<nuraft::snapshot> snapshot, std::unique_ptr<SnapshotStream> stream) {
         source_.publish(std::move(snapshot), std::move(stream));
@@ -727,31 +667,21 @@ private:
         const auto& b = captured.boundary();
         SnapshotTimings phases;
         phases.checkpoint_us = micros(frozen - started);
-#ifdef STATEKV_TEST_SMALL_SEGMENTS
-        if (install_->worker) {
-            const char* path = std::getenv("SKV_TRIGGER");
-            if (path) {
-                const auto gate = std::string(path) + ".snapshot-block";
-                if (std::filesystem::exists(gate)) {
-                    std::fprintf(stderr, "snapshot_frozen index=%llu\n", static_cast<unsigned long long>(b.index));
-                    const auto deadline = Clock::now() + std::chrono::seconds(15);
-                    while (std::filesystem::exists(gate)) {
-                        if (Clock::now() >= deadline) std::_Exit(EXIT_FAILURE);
-                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                    }
-                }
-            }
-        }
-#endif
+        hooks::snapshotFrozen(static_cast<bool>(install_->worker), b.index);
         auto sender = SnapshotStream::finishSender(snapshots, captured, phases);
         bool success = sender.status() == Status::Ok;
         const auto published = Clock::now();
+        long long prewrite_us = 0;
         if (success) {
             install_->published = b;
             const auto through = b.index - install_->reserved;
-            if (install_->worker &&
-                install_->prepareBackground(store_->committedLog(), through) != Status::Ok)
-                std::_Exit(EXIT_FAILURE);
+            if (install_->worker) {
+                if (install_->prepareBackground(store_->committedLog(), through) != Status::Ok)
+                    std::_Exit(EXIT_FAILURE);
+                const auto start = Clock::now();
+                if (store_->prepareCompact(through) != Status::Ok) std::_Exit(EXIT_FAILURE);
+                prewrite_us = micros(Clock::now() - start);
+            }
             setSnapshot(nuraft::cs_new<nuraft::snapshot>(b.index, b.term, config),
                         std::move(sender).value());
             install_->authorized = through;
@@ -768,14 +698,14 @@ private:
             std::cerr << "snapshot cleanup deferred at " << b.index << std::endl;
         std::fprintf(stderr, "raft_snapshot us=%lld node=%u index=%llu ok=%d publish_us=%lld callback_us=%lld "
                      "previous_us=%lld checkpoint_us=%lld verify_us=%lld inventory_us=%lld "
-                     "manifest_us=%lld sender_us=%lld background=%d prepare_us=%lld cleanup_us=%lld\n",
+                     "manifest_us=%lld sender_us=%lld background=%d prepare_us=%lld cleanup_us=%lld prewrite_us=%lld\n",
                      micros(started.time_since_epoch()), static_cast<unsigned>(install_->nodeId()),
                      static_cast<unsigned long long>(b.index), success, micros(published - started),
                      micros(completed - prepared), static_cast<long long>(phases.previous_us),
                      static_cast<long long>(phases.checkpoint_us), static_cast<long long>(phases.verify_us),
                      static_cast<long long>(phases.inventory_us), static_cast<long long>(phases.manifest_us),
                      static_cast<long long>(phases.sender_us), install_->worker != nullptr,
-                     micros(prepared - published), micros(Clock::now() - completed));
+                     micros(prepared - published) - prewrite_us, micros(Clock::now() - completed), prewrite_us);
     }
 
     KVStateMachine& machine_;
@@ -783,6 +713,7 @@ private:
     nuraft::ptr<DiskLogStore> store_;
     std::shared_ptr<OnlineInstall> install_;
     SnapshotSource source_;
+    unsigned long long install_count_ = 0;
 #ifdef STATEKV_BATCH_APPLY
     std::vector<ApplyResult> prepared_;
     Index next_result_ = 0;
@@ -791,6 +722,16 @@ private:
 };
 
 }  // namespace
+
+RaftNodeOptions::RaftNodeOptions(Profile profile) {
+    // 原版 NuRaft 不提供批量提交回调和 ReadIndex，保留完整基线路径。
+    if (profile == Profile::Baseline || !supportsApplyBatch(8)) return;
+    group_commit = true;
+    apply_batch = 8;
+    follower_batch = true;
+    read_index = true;
+    async_snapshot = true;
+}
 
 bool RaftNodeOptions::supportsApplyBatch(std::size_t limit) noexcept {
 #ifdef STATEKV_BATCH_APPLY
@@ -907,9 +848,7 @@ struct RaftNode::Impl {
         const auto installed_index = applied.index;
         SnapshotBoundary base;
         SegmentedWal::Options storage;
-#ifdef STATEKV_TEST_SMALL_SEGMENTS
-        storage.segment_size = 1024;
-#endif
+        hooks::configure(storage);
         storage.directory = options.data_dir + "/raft_wal";
         storage.cluster_id = options.cluster_id;
         storage.node_id = options.node_id;
@@ -989,7 +928,10 @@ struct RaftNode::Impl {
             if (snap_config->get_log_idx() != saved.config_index) return Status::Corruption;
             const auto confirmed = startup_sender->confirmCurrent(snapshots);
             if (confirmed != Status::Ok) return confirmed;
-            if (snapshots.collectOnStartup(startup_sender->generation()) != Status::Ok)
+            const auto active_work = installed.status() == Status::Ok
+                ? installed.value().generation() : std::string{};
+            state_machine->restoreWork(active_work, startup_sender->generation());
+            if (snapshots.collectOnStartup(startup_sender->generation(), active_work) != Status::Ok)
                 std::cerr << "deferred cleanup of retired snapshot generations" << std::endl;
             state_machine->setSnapshot(nuraft::cs_new<nuraft::snapshot>(
                 saved.index, saved.term, snap_config), std::move(startup_sender));
@@ -1001,22 +943,13 @@ struct RaftNode::Impl {
         nuraft::raft_params params;
         params.return_method_ = nuraft::raft_params::async_handler;
         params.parallel_log_appending_ = false;
+        // 追赶时 NuRaft 默认可发 100 条，超过 WAL 合批上限会使整批退回逐条刷盘。
+        if (options.follower_batch) params.with_max_append_size(SegmentedWal::kGroupEntries);
         params.snapshot_distance_ = options.snapshot_distance;
         params.reserved_log_items_ = RaftNodeOptions::kReservedLogItems;
         bool batch = options.group_commit;
         bool shared = batch;
-#ifdef STATEKV_TEST_SMALL_SEGMENTS
-        const char* scenario = std::getenv("SKV_FAULT");
-        batch = scenario && std::string_view(scenario) == "batch";
-        shared = sharedProbeEnabled();
-        const char* batch_fault = std::getenv("SKV_BATCH_FAULT");
-        if ((scenario && (std::string_view(scenario).find("snapshot") == 0 ||
-                          std::string_view(scenario) == "read_index_rpc")) ||
-            (batch_fault && std::string_view(batch_fault) == "batch_apply_snapshot")) {
-            params.snapshot_distance_ = 12;
-            params.reserved_log_items_ = 4;
-        }
-#endif
+        hooks::configure(params, batch, shared);
         // 在 launcher 启动回调前发布队列。共享批必须与配置追加在主锁下串行。
         proposals = std::make_shared<ProposalQueue>(options.service_options, options.request_timeout,
                                                     options.read_index);
@@ -1121,15 +1054,17 @@ struct RaftNode::Impl {
     }
 
     SubmitOutcome trySubmit(std::string command, CommandService::Completion completion) {
-        bool read = false;
+        std::string read_key;
 #ifdef STATEKV_BATCH_APPLY
         if (options.read_index) {
             v4::Command decoded;
-            read = decoded.ParseFromString(command) && decoded.format_version() == kCommandFormatVersion &&
+            const bool read = decoded.ParseFromString(command) &&
+                   decoded.format_version() == kCommandFormatVersion &&
                    decoded.op() == v4::Command::OP_GET && !decoded.key().empty() &&
                    decoded.key().size() <= kMaxKeyBytes && decoded.value().empty() &&
                    decoded.client_id().empty() && !decoded.request_id() &&
                    !decoded.expected_revision();
+            if (read) read_key = std::move(*decoded.mutable_key());
         }
 #endif
         std::lock_guard<std::mutex> lock(submit_mutex);
@@ -1141,12 +1076,9 @@ struct RaftNode::Impl {
             return SubmitOutcome{Status::NotLeader,
                                  leader > 0 ? static_cast<std::uint32_t>(leader) : 0};
         }
-        const auto status = proposals->submit(std::move(command), std::move(completion), read);
-#ifdef STATEKV_TEST_SMALL_SEGMENTS
-        if ((state_machine->batch_queue || options.read_index) &&
-            status == Status::Ok)
-            std::fprintf(stderr, "probe_enqueued\n");
-#endif
+        const auto status = proposals->submit(std::move(command), std::move(completion),
+                                              std::move(read_key));
+        hooks::submitted(state_machine->batch_queue || options.read_index, status);
         return {status, 0};
     }
 
@@ -1199,56 +1131,20 @@ struct RaftNode::Impl {
             });
     }
 
-#if defined(STATEKV_TEST_SMALL_SEGMENTS) && defined(STATEKV_BATCH_APPLY)
-    bool tryReadIndexProbe(const ProposalQueue::Item& item) {
-        if (!readIndexProbeEnabled()) return false;
-        v4::Command command;
-        if (!command.ParseFromString(item.command) || command.op() != v4::Command::OP_GET ||
-            command.key() != "read-index-test") return false;
-        const auto round = raft->start_read_index();
-        using Phase = nuraft::raft_server::read_index_status;
-        Phase last = Phase::invalid;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(900);
-        while (round && std::chrono::steady_clock::now() < deadline) {
-            nuraft::ulong index = 0;
-            const auto phase = raft->check_read_index(round, index);
-            if (phase == Phase::ready) {
-                auto consumed = index;
-                if (raft->check_read_index(round, consumed) != Phase::invalid || consumed)
-                    throw std::logic_error("read index round was reusable");
-                proposals->finish(item.id, {Status::Ok, "read-index-test", index, 0});
-                return true;
-            }
-            if (phase == Phase::invalid) break;
-            if (phase != last) {
-                std::fprintf(stderr, "%s\n", phase == Phase::awaiting_apply
-                    ? "read_index_awaiting_apply" : "read_index_awaiting_quorum");
-                last = phase;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        }
-        proposals->finish(item.id, {round ? Status::Timeout : Status::Unavailable, {}, 0, 0});
-        return true;
-    }
-#endif
-
 #ifdef STATEKV_BATCH_APPLY
-    void readIndexBatch(const ProposalQueue::Item& first,
-                        const std::vector<ProposalQueue::Item>& extra) {
+    void readIndexBatch(ProposalQueue::Item& first, std::vector<ProposalQueue::Item>& extra) {
         using Result = StatusOr<KVStateMachine::AppliedRead>;
         using Clock = std::chrono::steady_clock;
         std::vector<ProposalQueue::Attempt> ids;
         std::vector<std::string> keys;
         ids.reserve(1 + extra.size());
         keys.reserve(1 + extra.size());
-        const auto add = [&](const ProposalQueue::Item& item) {
-            v4::Command read;
-            if (!read.ParseFromString(item.command)) throw std::logic_error("invalid indexed read");
+        const auto add = [&](ProposalQueue::Item& item) {
             ids.push_back(item.id);
-            keys.push_back(std::move(*read.mutable_key()));
+            keys.push_back(std::move(item.command));
         };
         add(first);
-        for (const auto& item : extra) add(item);
+        for (auto& item : extra) add(item);
         const auto deadline = (extra.empty() ? first : extra.back()).deadline;
         const auto term = raft->get_term();
         auto deliver = std::make_shared<std::promise<Result>>();
@@ -1271,9 +1167,7 @@ struct RaftNode::Impl {
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
                     continue;
                 }
-#ifdef STATEKV_TEST_SMALL_SEGMENTS
-                if (readIndexProbeEnabled()) std::fprintf(stderr, "read_index_rpc count=%zu\n", ids.size());
-#endif
+                hooks::readStarted(ids.size());
             }
             // Wake on delivery. The bounded wait also notices stepdown and shutdown.
             if (result.wait_until(std::min(deadline, Clock::now() + std::chrono::milliseconds(10))) !=
@@ -1286,9 +1180,7 @@ struct RaftNode::Impl {
             } else if (view.status() != Status::Ok) {
                 proposals->finishBatch(ids, view.status());
             } else {
-                const auto& values = view.value().results;
-                if (values.size() != ids.size()) throw std::logic_error("read result count mismatch");
-                for (std::size_t i = 0; i < ids.size(); ++i) proposals->finish(ids[i], values[i]);
+                proposals->finishReads(ids, view.value().results);
             }
             return;
         }
@@ -1315,10 +1207,7 @@ struct RaftNode::Impl {
     void run() {
         ProposalQueue::Item item;
         std::vector<ProposalQueue::Item> extra;
-        auto* batch = state_machine->batch_queue ? &extra : nullptr;
-#ifdef STATEKV_TEST_SMALL_SEGMENTS
-        batch = nullptr;  // 故障探针在取首条后控制取批时机。
-#endif
+        auto* batch = hooks::drainOnTake && state_machine->batch_queue ? &extra : nullptr;
         while (proposals->take(item, batch)) {
             if (fatal.load(std::memory_order_acquire)) {
                 proposals->finish(item.id, {Status::Unavailable, {}, 0, 0});
@@ -1327,9 +1216,7 @@ struct RaftNode::Impl {
                 continue;
             }
             try {
-#if defined(STATEKV_TEST_SMALL_SEGMENTS) && defined(STATEKV_BATCH_APPLY)
-                if (tryReadIndexProbe(item)) continue;
-#endif
+                if (hooks::intercept(*raft, *proposals, item)) continue;
                 if (state_machine->batch_queue && tryGroupProposal(*raft, proposals, item, extra)) continue;
                 propose(item);
             } catch (const std::exception&) {
@@ -1372,6 +1259,16 @@ struct RaftNode::Impl {
             // 回调线程尚未退出时不能释放状态机。
             std::terminate();
         }
+#ifdef STATEKV_BATCH_APPLY
+        // 汇总输出避免逐 RPC 日志影响追赶性能。
+        if (options.follower_batch && log_store && raft) {
+            const auto stats = log_store->followerStats();
+            std::cerr << "raft_follower node=" << options.node_id << " batches=" << stats.batches
+                      << " records=" << stats.records << " max_entries=" << stats.max_entries
+                      << " over_count=" << stats.over_count << " over_bytes=" << stats.over_bytes
+                      << " invalid=" << stats.invalid << " discontinuous=" << stats.discontinuous << '\n';
+        }
+#endif
         launcher.reset();
         raft.reset();
     }

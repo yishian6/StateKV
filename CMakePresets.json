@@ -7,11 +7,25 @@
   },
   "configurePresets": [
     {
+      "name": "core",
+      "displayName": "Core tests without brpc",
+      "inherits": "release",
+      "binaryDir": "${sourceDir}/build/core",
+      "cacheVariables": {
+        "BUILD_TESTING": "ON",
+        "STATEKV_BUILD_V4": "ON",
+        "STATEKV_BUILD_RPC": "OFF",
+        "STATEKV_BUILD_BENCH": "OFF",
+        "STATEKV_BUILD_M0": "OFF"
+      }
+    },
+    {
       "name": "base",
       "hidden": true,
       "generator": "Ninja",
       "cacheVariables": {
         "CMAKE_CXX_STANDARD": "17",
+        "STATEKV_BATCH_APPLY": "ON",
         "CMAKE_CXX_STANDARD_REQUIRED": "ON",
         "CMAKE_CXX_EXTENSIONS": "OFF",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
@@ -52,6 +66,11 @@
   ],
   "buildPresets": [
     {
+      "name": "core",
+      "configurePreset": "core",
+      "jobs": 2
+    },
+    {
       "name": "debug-asan",
       "configurePreset": "debug-asan",
       "jobs": 2
@@ -68,6 +87,12 @@
     }
   ],
   "testPresets": [
+    {
+      "name": "core",
+      "configurePreset": "core",
+      "execution": { "noTestsAction": "error" },
+      "output": { "outputOnFailure": true }
+    },
     {
       "name": "debug-asan",
       "configurePreset": "debug-asan",

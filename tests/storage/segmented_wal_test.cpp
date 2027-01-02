@@ -33,14 +33,17 @@ using statekv::WalEntry;
 using statekv::WalRecord;
 using statekv::test::TempDir;
 
-std::unique_ptr<SegmentedWal> OpenWal(const std::string& directory,
-                                      std::uint64_t segment_size = 64U * 1024U * 1024U,
-                                      std::string cluster_id = "cluster-a",
-                                      std::uint32_t node_id = 1) {
+SegmentedWal::Options WalOptions(const std::string& directory) {
     SegmentedWal::Options options;
     options.directory = directory;
-    options.cluster_id = std::move(cluster_id);
-    options.node_id = node_id;
+    options.cluster_id = "cluster-a";
+    options.node_id = 1;
+    return options;
+}
+
+std::unique_ptr<SegmentedWal> OpenWal(const std::string& directory,
+                                      std::uint64_t segment_size = 64U * 1024U * 1024U) {
+    auto options = WalOptions(directory);
     options.segment_size = segment_size;
     auto opened = SegmentedWal::open(std::move(options));
     if (opened.status() != Status::Ok) {
@@ -252,10 +255,7 @@ TEST(SegmentedWalTest, SnapshotCannotContradictProtectedPrefix) {
         ASSERT_EQ(wal->append(MakeEntry(1, "a")), Status::Ok);
         ASSERT_EQ(wal->append(MakeEntry(3, "b")), Status::Ok);
     }
-    SegmentedWal::Options options;
-    options.directory = root.path();
-    options.cluster_id = "cluster-a";
-    options.node_id = 1;
+    auto options = WalOptions(root.path());
     options.protected_index = 2;
     auto opened = SegmentedWal::open(options);
     ASSERT_EQ(opened.status(), Status::Ok);
@@ -339,10 +339,7 @@ TEST(SegmentedWalTest, NeverRepairsProtectedTail) {
     }
     const auto path = SegmentFiles(dir).at(0).second;
     const auto original = ReadBinary(path);
-    SegmentedWal::Options options;
-    options.directory = dir;
-    options.cluster_id = "cluster-a";
-    options.node_id = 1;
+    auto options = WalOptions(dir);
     options.protected_index = 1;
     for (const auto size : {std::size_t{28}, std::size_t{35}, original.size() - 1}) {
         const auto damaged = original.substr(0, size);
@@ -367,11 +364,7 @@ TEST(SegmentedWalTest, RefusesInflatedLengthWithoutTruncation) {
     bytes[length_offset] ^= 8;  // 5 -> 13，伪装成正文短写
 
     WriteBinary(files.front().second, bytes);
-    SegmentedWal::Options options;
-    options.directory = directory;
-    options.cluster_id = "cluster-a";
-    options.node_id = 1;
-    EXPECT_EQ(SegmentedWal::open(std::move(options)).status(), Status::Corruption);
+    EXPECT_EQ(SegmentedWal::open(WalOptions(directory)).status(), Status::Corruption);
     EXPECT_EQ(ReadBinary(files.front().second), bytes);
 }
 
@@ -393,11 +386,7 @@ TEST(SegmentedWalTest, RefusesInternalGapEvenWhenRemainingRecordsHaveValidChecks
     auto damaged = ReadBinary(path);
     damaged.erase(begin, end - begin);
     WriteBinary(path, damaged);
-    SegmentedWal::Options options;
-    options.directory = dir;
-    options.cluster_id = "cluster-a";
-    options.node_id = 1;
-    EXPECT_EQ(SegmentedWal::open(options).status(), Status::Corruption);
+    EXPECT_EQ(SegmentedWal::open(WalOptions(dir)).status(), Status::Corruption);
     EXPECT_EQ(ReadBinary(path), damaged);
 }
 
@@ -414,10 +403,7 @@ TEST(SegmentedWalTest, RefusesCompleteRecordCrcCorruption) {
     ASSERT_FALSE(bytes.empty());
     bytes.back() = static_cast<char>(bytes.back() ^ 0x01);
     WriteBinary(files.front().second, bytes);
-    SegmentedWal::Options options;
-    options.directory = directory;
-    options.cluster_id = "cluster-a";
-    options.node_id = 1;
+    auto options = WalOptions(directory);
     testing::internal::CaptureStderr();
     const auto status = SegmentedWal::open(std::move(options)).status();
     const auto diagnostic = testing::internal::GetCapturedStderr();
@@ -434,15 +420,11 @@ TEST(SegmentedWalTest, RefusesIdentityMismatch) {
         auto wal = OpenWal(directory);
         ASSERT_EQ(wal->append(MakeEntry(1, "payload")), Status::Ok);
     }
-    SegmentedWal::Options cluster_options;
-    cluster_options.directory = directory;
+    auto cluster_options = WalOptions(directory);
     cluster_options.cluster_id = "cluster-b";
-    cluster_options.node_id = 1;
     EXPECT_EQ(SegmentedWal::open(std::move(cluster_options)).status(), Status::Corruption);
 
-    SegmentedWal::Options node_options;
-    node_options.directory = directory;
-    node_options.cluster_id = "cluster-a";
+    auto node_options = WalOptions(directory);
     node_options.node_id = 2;
     EXPECT_EQ(SegmentedWal::open(std::move(node_options)).status(), Status::Corruption);
 }
@@ -461,11 +443,7 @@ TEST(SegmentedWalTest, MissingSealedSegmentRefusesOpen) {
     const auto files = SegmentFiles(directory);
     ASSERT_GT(files.size(), 1U);
     ASSERT_TRUE(std::filesystem::remove(files.front().second));
-    SegmentedWal::Options options;
-    options.directory = directory;
-    options.cluster_id = "cluster-a";
-    options.node_id = 1;
-    EXPECT_EQ(SegmentedWal::open(std::move(options)).status(), Status::Corruption);
+    EXPECT_EQ(SegmentedWal::open(WalOptions(directory)).status(), Status::Corruption);
 }
 
 TEST(SegmentedWalTest, MissingManifestWithDataRefusesInitialization) {
@@ -476,11 +454,7 @@ TEST(SegmentedWalTest, MissingManifestWithDataRefusesInitialization) {
         ASSERT_EQ(wal->append(MakeEntry(1, "payload")), Status::Ok);
     }
     std::filesystem::remove(directory + "/MANIFEST");
-    SegmentedWal::Options options;
-    options.directory = directory;
-    options.cluster_id = "cluster-a";
-    options.node_id = 1;
-    EXPECT_EQ(SegmentedWal::open(std::move(options)).status(), Status::Corruption);
+    EXPECT_EQ(SegmentedWal::open(WalOptions(directory)).status(), Status::Corruption);
 }
 
 TEST(SegmentedWalTest, RefusesV1ManifestWithValidChecksum) {
@@ -513,11 +487,7 @@ TEST(SegmentedWalTest, CorruptedManifestRefusesOpen) {
     ASSERT_GT(bytes.size(), 12U);
     bytes[8] = static_cast<char>(bytes[8] ^ 0x40);
     WriteBinary(manifest, bytes);
-    SegmentedWal::Options options;
-    options.directory = directory;
-    options.cluster_id = "cluster-a";
-    options.node_id = 1;
-    EXPECT_EQ(SegmentedWal::open(std::move(options)).status(), Status::Corruption);
+    EXPECT_EQ(SegmentedWal::open(WalOptions(directory)).status(), Status::Corruption);
 }
 
 TEST(SegmentedWalTest, RejectsOutOfRangeAndIdentityErrors) {
@@ -706,4 +676,64 @@ TEST(WalBatch, BlockScanStopsAtSegmentAndRejectsDamagedPayload) {
     WriteBinary(path, bytes);
     EXPECT_EQ(wal->entries(1, 5, true).status(), Status::Corruption);
     EXPECT_TRUE(wal->failed());
+}
+
+TEST(SegmentedWal, PreparedSuffixCannotResurrectOverwrittenOrRolledRecords) {
+    for (bool roll : {false, true}) {
+        TempDir root;
+        auto wal = OpenWal(root.path(), 256);
+        ASSERT_EQ(wal->appendBatch({MakeEntry(1, "one"), MakeEntry(1, "two"),
+                                    MakeEntry(1, "obsolete")}).status(), Status::Ok);
+        ASSERT_EQ(wal->prepareCompact(1), Status::Ok);
+        if (roll) {
+            ASSERT_EQ(wal->append(MakeEntry(2, std::string(180, 'r'))), Status::Ok);
+            ASSERT_EQ(wal->segmentCount(), 2U);
+        } else {
+            ASSERT_EQ(wal->writeAt(3, MakeEntry(2, "changed")), Status::Ok);
+        }
+        ASSERT_EQ(wal->compact(1), Status::Ok);
+        wal.reset();
+        wal = OpenWal(root.path(), 256);
+        EXPECT_EQ(wal->startIndex(), 2U);
+        EXPECT_EQ(wal->entryAt(2).value().payload, "two");
+        EXPECT_EQ(wal->entryAt(3).value().payload, roll ? "obsolete" : "changed");
+        if (roll) { EXPECT_EQ(wal->entryAt(4).value().payload, std::string(180, 'r')); }
+    }
+}
+
+TEST(SegmentedWal, PrepareRacesWithAppendsAndChecksEveryRetainedRecord) {
+    TempDir root;
+    auto wal = OpenWal(root.path());
+    ASSERT_EQ(wal->appendBatch({MakeEntry(1, "base"), MakeEntry(1, "keep")}).status(), Status::Ok);
+    auto prepare = std::async(std::launch::async, [&] { return wal->prepareCompact(1); });
+    for (Index i = 3; i <= 20; ++i)
+        ASSERT_EQ(wal->append(MakeEntry(2, std::to_string(i))), Status::Ok);
+    ASSERT_EQ(prepare.get(), Status::Ok);
+    ASSERT_EQ(wal->compact(1), Status::Ok);
+    wal.reset();
+    wal = OpenWal(root.path());
+    EXPECT_EQ(wal->entryAt(2).value().payload, "keep");
+    for (Index i = 3; i <= 20; ++i)
+        EXPECT_EQ(wal->entryAt(i).value().payload, std::to_string(i));
+    auto path = root.path() + "/wal-2.seg";
+    auto bytes = ReadBinary(path);
+    ASSERT_FALSE(bytes.empty());
+    bytes.back() ^= 1;
+    WriteBinary(path, bytes);
+    EXPECT_EQ(wal->prepareCompact(2), Status::Corruption);
+    EXPECT_TRUE(wal->failed());
+}
+
+TEST(SegmentedWal, TruncatedDraftNeverReplacesDurableLog) {
+    TempDir root;
+    auto wal = OpenWal(root.path());
+    ASSERT_EQ(wal->appendBatch({MakeEntry(1, "base"), MakeEntry(1, "kept")}).status(), Status::Ok);
+    ASSERT_EQ(wal->prepareCompact(1), Status::Ok);
+    std::filesystem::resize_file(root.path() + "/wal-2.seg", 28);
+    EXPECT_EQ(wal->compact(1), Status::Corruption);
+    EXPECT_TRUE(wal->failed());
+    wal.reset();
+    wal = OpenWal(root.path());
+    EXPECT_EQ(wal->startIndex(), 1U);
+    EXPECT_EQ(wal->entryAt(2).value().payload, "kept");
 }

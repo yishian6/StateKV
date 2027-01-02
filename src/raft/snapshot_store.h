@@ -21,6 +21,16 @@ struct SnapshotBoundary {
     Index config_index = 0;
     std::string config;
     KVStateMachine::Prefix prefix{};
+
+    /// WAL 回收记录和快照清单共享相同的已应用前缀。
+    template <typename Record>
+    void writeTo(Record& record) const {
+        record.set_index(index);
+        record.set_term(term);
+        record.set_config_index(config_index);
+        record.set_config(config);
+        record.set_prefix(prefix.data(), prefix.size());
+    }
 };
 
 // capture 由状态机所有者执行，发布可移交唯一后台任务。发布与安装互斥。
@@ -31,9 +41,11 @@ public:
         : root_(root), cluster_(cluster), node_(node), machine_(machine) {}
 
     // 仅由发布者对已经结束所有发送会话的旧代调用。
-    Status retire(const std::string& generation) const;
+    // active_work 必须来自完成恢复或持久化切换后的 installed；为空时不删除工作库。
+    Status retire(const std::string& generation, const std::string& active_work = {}) const;
     // 仅允许在完成恢复校验且网络尚未启动时调用，此时没有发送会话。
-    Status collectOnStartup(const std::string& verified_generation) const;
+    Status collectOnStartup(const std::string& verified_generation,
+                            const std::string& active_work) const;
     class Capture {
         friend class SnapshotStore;
         SnapshotBoundary boundary_;

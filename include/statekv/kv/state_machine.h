@@ -178,7 +178,7 @@ private:
 
     /// 单次同步写入业务变更、去重和最终进度，成功后才发布内存状态。
     Status persist(rocksdb::WriteBatch& batch, Index index, const Prefix& prefix,
-                   std::uint64_t clients);
+                   std::uint64_t clients, bool trace_write = true);
 
     std::unique_ptr<rocksdb::DB> db_;
     std::size_t max_clients_;

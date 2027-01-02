@@ -1,0 +1,38 @@
+name: StateKV core dependencies
+description: Prepare pinned sources and reuse compiled dependencies across core test jobs
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v4
+      with:
+        repository: eBay/NuRaft
+        ref: 0563f31059cae5b45d2cb57576916984d9513630 # v3.0.0
+        path: third_party/NuRaft-3.0.0
+        persist-credentials: false
+    - name: Install build tools
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y ninja-build patch libboost-system-dev libssl-dev zlib1g-dev googletest
+    - uses: actions/cache@v4
+      id: deps
+      with:
+        path: third_party/install
+        key: core-ubuntu24-${{ runner.arch }}-${{ hashFiles('.github/build-core-deps.sh', '.github/actions/core-deps/action.yml') }}
+    - uses: actions/checkout@v4
+      if: steps.deps.outputs.cache-hit != 'true'
+      with:
+        repository: protocolbuffers/protobuf
+        ref: 48cb18e5c419ddd23d9badcfe4e9df7bde1979b2 # v3.6.1
+        path: third_party/protobuf
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      if: steps.deps.outputs.cache-hit != 'true'
+      with:
+        repository: facebook/rocksdb
+        ref: fae8a27fbd6f54aea1a1bfe32c0d058807ceb8f4 # v10.6.2
+        path: third_party/rocksdb
+        persist-credentials: false
+    - if: steps.deps.outputs.cache-hit != 'true'
+      shell: bash
+      run: bash .github/build-core-deps.sh

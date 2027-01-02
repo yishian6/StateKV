@@ -31,7 +31,11 @@ std::future<StatusOr<Index>> GroupCommitWriter::submit(WalEntry entry) {
             queue_.push_back({std::move(entry), Clock::now() + std::chrono::microseconds(200),
                               std::move(result)});
             queued_bytes_ += size;
-            changed_.notify_one();
+            // 首条启动计时，之后仅在达到封批条件时唤醒唯一写线程。
+            if (queue_.size() == 1 || queue_.size() == max_entries_ ||
+                (queued_bytes_ >= SegmentedWal::kGroupBytes &&
+                 queued_bytes_ - size < SegmentedWal::kGroupBytes))
+                changed_.notify_one();
         }
     }
     return future;

@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <iostream>
 #include <set>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -15,7 +14,7 @@
 
 #include <brpc/channel.h>
 #include <brpc/controller.h>
-#include <charconv>
+#include "parse_integer.h"
 
 #include "kv.pb.h"
 #include "statekv/config/cluster_config.h"
@@ -39,42 +38,31 @@ void printUsage(const char* program) {
                  " get KEY | put KEY VALUE | delete KEY | cas KEY EXPECTED VALUE\n";
 }
 
-template <typename T>
-bool parseNumber(std::string_view text, T& value) {
-    const auto end = text.data() + text.size();
-    const auto result = std::from_chars(text.data(), end, value);
-    return result.ec == std::errc{} && result.ptr == end;
-}
-
 bool parseArguments(int argc, char** argv, Arguments& args) {
-    for (int index = 1; index < argc; ++index) {
-        const std::string argument = argv[index];
-        if (!args.command.empty()) {
-            args.command.push_back(argument);
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view option = argv[i];
+        if (option.empty() || option.front() != '-') {
+            args.command.assign(argv + i, argv + argc);
+            break;
+        }
+        if (option == "--direct") {
+            args.direct = true;
             continue;
         }
-        if (argument == "--config" && index + 1 < argc) {
-            args.config_path = argv[++index];
-        } else if (argument == "--node" && index + 1 < argc) {
-            if (!parseNumber(argv[++index], args.node_id)) {
-                return false;
-            }
-        } else if (argument == "--client-id" && index + 1 < argc) {
-            args.client_id = argv[++index];
-        } else if (argument == "--request-id" && index + 1 < argc) {
-            if (!parseNumber(argv[++index], args.request_id)) {
-                return false;
-            }
-        } else if (argument == "--timeout-ms" && index + 1 < argc) {
-            if (!parseNumber(argv[++index], args.timeout_ms)) {
-                return false;
-            }
-        } else if (argument == "--direct") {
-            args.direct = true;
-        } else if (!argument.empty() && argument[0] == '-') {
-            return false;
+        if (++i == argc) return false;
+        const char* value = argv[i];
+        if (option == "--config") {
+            args.config_path = value;
+        } else if (option == "--client-id") {
+            args.client_id = value;
+        } else if (option == "--node") {
+            if (!statekv::parseInteger(value, args.node_id)) return false;
+        } else if (option == "--request-id") {
+            if (!statekv::parseInteger(value, args.request_id)) return false;
+        } else if (option == "--timeout-ms") {
+            if (!statekv::parseInteger(value, args.timeout_ms)) return false;
         } else {
-            args.command.push_back(argument);
+            return false;
         }
     }
     return !args.config_path.empty() && args.node_id != 0 && !args.command.empty() &&
@@ -82,29 +70,11 @@ bool parseArguments(int argc, char** argv, Arguments& args) {
 }
 
 std::string statusName(statekv::v4::KvResponse::Status status) {
-    switch (status) {
-        case statekv::v4::KvResponse::OK:
-            return "OK";
-        case statekv::v4::KvResponse::NOT_FOUND:
-            return "NOT_FOUND";
-        case statekv::v4::KvResponse::CONFLICT:
-            return "CONFLICT";
-        case statekv::v4::KvResponse::NOT_LEADER:
-            return "NOT_LEADER";
-        case statekv::v4::KvResponse::TIMEOUT:
-            return "TIMEOUT";
-        case statekv::v4::KvResponse::BUSY:
-            return "BUSY";
-        case statekv::v4::KvResponse::INVALID:
-            return "INVALID";
-        case statekv::v4::KvResponse::UNAVAILABLE:
-            return "UNAVAILABLE";
-        case statekv::v4::KvResponse::STALE_REQUEST:
-            return "STALE_REQUEST";
-        case statekv::v4::KvResponse::STATUS_UNSPECIFIED:
-        default:
-            return "UNSPECIFIED";
+    using Reply = statekv::v4::KvResponse;
+    if (status == Reply::STATUS_UNSPECIFIED || !Reply::Status_IsValid(status)) {
+        return "UNSPECIFIED";
     }
+    return Reply::Status_Name(status);
 }
 
 std::string escapeValue(const std::string& value) {
@@ -234,7 +204,7 @@ int main(int argc, char** argv) {
             request.set_op(statekv::v4::KvRequest::OP_CAS);
             request.set_value(args.command[3]);
             std::uint64_t revision = 0;
-            if (!parseNumber(args.command[2], revision)) {
+            if (!statekv::parseInteger(args.command[2], revision)) {
                 std::cerr << "invalid expected revision\n";
                 return 2;
             }
@@ -248,8 +218,6 @@ int main(int argc, char** argv) {
     std::set<std::uint32_t> tried;
     std::uint32_t current = args.node_id;
     std::string last_error;
-    statekv::v4::KvResponse last_response;
-    bool have_response = false;
     const int max_attempts = args.direct ? 1 : static_cast<int>(config.nodes.size()) * 3;
     for (int attempt = 0; attempt < max_attempts; ++attempt) {
         const auto* node = config.findNode(current);
@@ -258,13 +226,7 @@ int main(int argc, char** argv) {
         }
         tried.insert(current);
         statekv::v4::KvResponse response;
-        if (!callNode(*node, request, args.timeout_ms, response, last_error)) {
-            if (args.direct) {
-                break;
-            }
-        } else {
-            last_response = response;
-            have_response = true;
+        if (callNode(*node, request, args.timeout_ms, response, last_error)) {
             if (args.direct || response.status() != statekv::v4::KvResponse::NOT_LEADER) {
                 printResponse(request, response);
                 return response.status() == statekv::v4::KvResponse::OK ? 0 : 3;
@@ -276,26 +238,13 @@ int main(int argc, char** argv) {
             }
         }
 
-        if (args.direct) {
-            break;
-        }
-        std::uint32_t next = 0;
-        for (const auto& candidate : config.nodes) {
-            if (tried.find(candidate.id) == tried.end()) {
-                next = candidate.id;
-                break;
-            }
-        }
-        if (next == 0) {
-            break;
-        }
-        current = next;
+        if (args.direct) break;
+        const auto next = std::find_if(config.nodes.begin(), config.nodes.end(),
+            [&](const auto& candidate) { return !tried.count(candidate.id); });
+        if (next == config.nodes.end()) break;
+        current = next->id;
     }
 
-    if (args.direct && have_response) {
-        printResponse(request, last_response);
-        return last_response.status() == statekv::v4::KvResponse::OK ? 0 : 3;
-    }
     if (!last_error.empty()) {
         std::cerr << "request failed: " << last_error << '\n';
     } else {

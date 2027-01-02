@@ -14,10 +14,24 @@ class SnapshotSource {
     };
     using Pin = std::shared_ptr<const Published>;
     Pin published_;
+    std::string active_work_;
     // 调用方串行执行后台发布、回收和远端安装。读取线程持 Pin，不接触此列表。
     std::vector<std::pair<std::string, std::weak_ptr<const Published>>> retired_;
 
 public:
+    // 仅在启动恢复完成、尚未开始发送时调用。工作库可以早于最新本地快照。
+    void restoreWork(const std::string& generation, const std::string& latest) {
+        active_work_ = generation;
+        if (!generation.empty() && generation != latest)
+            retired_.emplace_back(generation, std::weak_ptr<const Published>{});
+    }
+
+    // 调用者已切换 RocksDB、持久化 installed 并清除安装意图。
+    void installed(nuraft::ptr<nuraft::snapshot> snapshot, std::unique_ptr<SnapshotStream> stream) {
+        active_work_ = stream->generation();
+        publish(std::move(snapshot), std::move(stream));
+    }
+
     void publish(nuraft::ptr<nuraft::snapshot> snapshot, std::unique_ptr<SnapshotStream> stream) {
         Pin next = std::make_shared<Published>(Published{std::move(snapshot), std::move(stream)});
         auto old = std::atomic_exchange(&published_, next);
@@ -27,11 +41,11 @@ public:
 
     Status collect(const SnapshotStore& store) {
         for (auto it = retired_.begin(); it != retired_.end();) {
-            if (!it->second.expired()) {
+            if (it->first == active_work_ || !it->second.expired()) {
                 ++it;
                 continue;
             }
-            const auto status = store.retire(it->first);
+            const auto status = store.retire(it->first, active_work_);
             if (status != Status::Ok) return status;
             it = retired_.erase(it);
         }

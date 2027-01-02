@@ -12,7 +12,7 @@
 #include <iostream>
 #include <string>
 #include <thread>
-#include <charconv>
+#include "parse_integer.h"
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -31,7 +31,7 @@ volatile std::sig_atomic_t stop_requested = 0;
 void handleSignal(int) { stop_requested = 1; }
 
 void printUsage(const char* program) {
-    std::cerr << "usage: " << program << " --config FILE --node ID [--group-commit] [--single-mutex]"
+    std::cerr << "usage: " << program << " [--baseline] --config FILE --node ID [--group-commit] [--single-mutex]"
 #ifdef STATEKV_BATCH_APPLY
               << " [--apply-batch 1|4|8|16] [--follower-batch] [--read-index]"
 #endif
@@ -39,23 +39,19 @@ void printUsage(const char* program) {
               << " [--init | --checkpoint-only]\n";
 }
 
-// 拒绝部分解析、溢出和空值，避免把带尾缀的参数当作有效配置。
-template <typename Integer>
-bool parseInteger(std::string_view token, Integer& value) {
-    const auto end = token.data() + token.size();
-    const auto parsed = std::from_chars(token.data(), end, value);
-    return parsed.ec == std::errc{} && parsed.ptr == end;
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
-    statekv::RaftNodeOptions raft_options;
+    // 先选配置，再解析覆盖项，避免回退开关悄悄覆盖之前指定的参数。
+    using statekv::parseInteger;
+    using Options = statekv::RaftNodeOptions;
+    const bool baseline = argc > 1 && std::string_view(argv[1]) == "--baseline";
+    Options raft_options(baseline ? Options::Profile::Baseline : Options::Profile::Default);
     bool initialize = false;
     bool checkpoint_only = false;
     std::string config_path;
     std::uint32_t node_id = 0;
-    for (int index = 1; index < argc; ++index) {
+    for (int index = baseline ? 2 : 1; index < argc; ++index) {
         const std::string argument = argv[index];
         if (argument == "--init") {
             initialize = true;
@@ -63,7 +59,7 @@ int main(int argc, char** argv) {
             raft_options.async_snapshot = true;
         } else if (argument == "--snapshot-distance" && index + 1 < argc) {
             if (!parseInteger(argv[++index], raft_options.snapshot_distance) ||
-                raft_options.snapshot_distance <= statekv::RaftNodeOptions::kReservedLogItems) {
+                raft_options.snapshot_distance <= Options::kReservedLogItems) {
                 printUsage(argv[0]);
                 return 2;
             }
@@ -76,7 +72,7 @@ int main(int argc, char** argv) {
             raft_options.read_index = true;
         } else if (argument == "--apply-batch" && index + 1 < argc) {
             if (!parseInteger(argv[++index], raft_options.apply_batch) ||
-                !statekv::RaftNodeOptions::supportsApplyBatch(raft_options.apply_batch)) {
+                !Options::supportsApplyBatch(raft_options.apply_batch)) {
                 printUsage(argv[0]);
                 return 2;
             }
