@@ -14,6 +14,7 @@ install_dependency() {
 install_dependency gtest /usr/src/googletest -DBUILD_GMOCK=OFF
 install_dependency protobuf third_party/protobuf/cmake -Dprotobuf_BUILD_TESTS=OFF \
     -Dprotobuf_WITH_ZLIB=OFF -DCMAKE_CXX_STANDARD=14
-install_dependency rocksdb third_party/rocksdb -DROCKSDB_BUILD_SHARED=OFF \
+# UBSan 的虚表检查需要 Release 静态库提供 RocksDB 类型信息。
+install_dependency rocksdb third_party/rocksdb -DROCKSDB_BUILD_SHARED=OFF -DUSE_RTTI=ON \
     -DWITH_TESTS=OFF -DWITH_GFLAGS=OFF -DWITH_BENCHMARK_TOOLS=OFF \
     -DWITH_CORE_TOOLS=OFF -DWITH_TOOLS=OFF -DWITH_TRACE_TOOLS=OFF -DWITH_LIBURING=OFF -DFAIL_ON_WARNINGS=OFF -DPORTABLE=ON
